@@ -13,7 +13,7 @@
         },
         "RANSAC": {
             "iterations": 1000,
-            "manual_threshold": 0.02,
+            "manual_threshold": 0.01,
             "use_adaptive_threshold": true,
             "max_planes": 10
         }  
