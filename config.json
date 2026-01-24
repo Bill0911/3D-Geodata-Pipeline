@@ -1,0 +1,26 @@
+{
+    "IO": {
+        "default_input_path": "C:/Users/dober/Desktop/emit-it_appartement-variations_2025-12-08_1542/app_unfiltered.las",
+        "output_folder": "./output"
+    },
+    "PROCESSING": {
+        "voxel_size": 0.05,
+        "print_reduction_stats": true,
+        "NORMAL_ESTIMATION": {
+            "enable": true,
+            "radius": 0.1,
+            "max_nn": 30
+        },
+        "RANSAC": {
+            "iterations": 1000,
+            "manual_threshold": 0.02,
+            "use_adaptive_threshold": true,
+            "max_planes": 10
+        }  
+    },
+    "VISUALIZATION": {
+        "show_result": true,
+        "window_width": 1024,
+        "window_height": 768
+    }
+}
