@@ -22,27 +22,48 @@ def analyze_and_label_planes(plane_model):
 
 def detect_multiple_planes(pcd, config):
     params = config["PROCESSING"]["RANSAC"]
-    max_planes = params.get("max_planes", 5)
-    threshold = compute_adaptive_threshold(pcd) if params["use_adaptive_threshold"] else params["manual_threshold"]
+    max_planes = params.get("max_planes", 10)
+    threshold = compute_adaptive_threshold(pcd)
     
     current_pcd = pcd
-    detected_planes = []
-    colors = [[1, 0, 0.6], [0, 1, 0], [1, 0.5, 0], [0, 1, 1], [1, 1, 0]]
+    final_planes = []
+    horizontal_count = 0
 
     for i in range(max_planes):
-        if len(current_pcd.points) < 100: break
-        plane_model, inliers = current_pcd.segment_plane(
-            distance_threshold=threshold, 
-            ransac_n=3, 
-            num_iterations=params["iterations"]
-        )
+        if len(current_pcd.points) < 1000: break 
         
-        label = analyze_and_label_planes(plane_model)
-        plane_pcd = current_pcd.select_by_index(inliers)
-        plane_pcd.paint_uniform_color(colors[i % len(colors)])
+        model, inliers = current_pcd.segment_plane(threshold, 3, params["iterations"])
+        label = analyze_and_label_planes(model)
         
-        detected_planes.append(plane_pcd)
-        current_pcd = current_pcd.select_by_index(inliers, invert=True)
-        print(f"Plane {i+1} ({label}) Detected.")
+        # 1. Protect Floor/Ceiling
+        if label == "Horizontal":
+            horizontal_count += 1
+            if horizontal_count > 2: continue 
 
-    return detected_planes, current_pcd
+        # 2. THE FIX: Connectivity Check for Walls
+        if label == "Vertical":
+            plane_pcd = current_pcd.select_by_index(inliers)
+            
+            # Run a quick DBSCAN on the 'wall' points to check connectivity
+            # We use a tight epsilon to see if the surface is continuous
+            cluster_labels = np.array(plane_pcd.cluster_dbscan(eps=threshold*2, min_points=20))
+            
+            # If the 'wall' is split into many small pieces (e.g., separate cabinets),
+            # it is likely furniture. We skip extraction to let Phase 4 handle it.
+            if len(np.unique(cluster_labels)) > 2: 
+                print(f"Rejected fragmented Vertical plane {i+1} - protecting for Phase 4.")
+                continue
+            
+            # Also check if the largest piece is actually 'wall-sized'
+            # (e.g., must be at least 10% of the room's remaining points)
+            if len(inliers) < (len(pcd.points) * 0.10):
+                print(f"Rejected small Vertical plane {i+1} (possible furniture).")
+                continue
+
+        plane_pcd = current_pcd.select_by_index(inliers)
+        plane_pcd.paint_uniform_color([0.8, 0.2, 0.6] if label == "Horizontal" else [0, 1, 0])
+        
+        final_planes.append(plane_pcd)
+        current_pcd = current_pcd.select_by_index(inliers, invert=True)
+
+    return final_planes, current_pcd
