@@ -4,7 +4,7 @@
         "output_folder": "./output"
     },
     "PROCESSING": {
-        "voxel_size": 0.03,
+        "voxel_size": 0.035,
         "print_reduction_stats": true,
         "NORMAL_ESTIMATION": {
             "enable": true,
@@ -13,9 +13,9 @@
         },
         "RANSAC": {
             "iterations": 1000,
-            "manual_threshold": 0.05,
-            "use_adaptive_threshold": true,
-            "max_planes": 10
+            "manual_threshold": 0.15,
+            "use_adaptive_threshold": false,
+            "max_planes": 30
         }  
     },
     "VISUALIZATION": {

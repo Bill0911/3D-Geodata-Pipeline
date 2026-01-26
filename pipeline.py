@@ -12,16 +12,15 @@ def run_pipeline(config):
     pcd = estimate_normals(pcd, config)
     
     # Phase 3: RANSAC (Only for Floor and Ceiling)
-    # We only remove the horizontal shell to leave walls for Hybrid Segmentation
+    print("Extracting dominant planes (walls/floor/ceiling)...")
     planes, remaining_points = detect_multiple_planes(pcd, config)
 
     # Phase 4: Hybrid Segmentation (Normal-Aware)
     # This will separate the vertical walls from the cabinets attached to them
-    clustered_scene, labels = segment_objects_hybrid(
+    clustered_scene, labels = cluster_furniture(
         remaining_points,
-        eps=0.10,            # Spatial search radius
-        min_points=50,       # Density requirement
-        angle_threshold=20.0 # Sharpness threshold to break clusters
+        eps=0.1, 
+        min_points=3,     
     )
     
     if config["VISUALIZATION"]["show_result"]:

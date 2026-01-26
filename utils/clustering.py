@@ -2,7 +2,7 @@ import open3d as o3d
 import numpy as np
 import matplotlib.pyplot as plt
 
-def cluster_furniture(pcd, eps=0.02, min_points=20):
+def cluster_furniture(pcd, eps=0.1, min_points=3):
     print(f"Clustering furniture (Epsilon: {eps}, Min Points: {min_points})...")
     
     labels = np.array(pcd.cluster_dbscan(eps=eps, min_points=min_points, print_progress=True))
