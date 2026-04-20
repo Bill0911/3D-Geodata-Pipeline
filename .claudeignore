@@ -1,0 +1,25 @@
+# Files to ignore during context exploration
+# Reduces token usage by skipping unnecessary files
+
+# Third-party system configs
+.gemini/
+GEMINI.md
+AGENTS.md
+
+# Licensing (already understood)
+LICENSE
+README.md
+
+# Git internals (only commits matter)
+.git/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Data files (too large, regenerated)
+*.npy
+*.ply
+output/
+run_*/

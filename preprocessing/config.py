@@ -1,0 +1,116 @@
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass
+class PreprocessingConfig:
+    """All tunable parameters for the preprocessing pipeline."""
+
+    # ── Voxel downsampling ──
+    voxel_size: float = 0.03
+    coarse_voxel_size: Optional[float] = None
+    # If set, a coarse pass runs first to tame extreme density peaks
+    # before the fine pass at voxel_size. Used by Gaussian strategy.
+
+    # ── Outlier removal ──
+    nb_neighbors: int = 16
+    std_multiplier: float = 2
+
+    # ── Normal estimation ──
+    normal_radius_multiplier: int = 4
+    # Multiplied by voxel_size to get the search radius for normals.
+    # LiDAR: 4 (points sit ON surfaces, small radius suffices)
+    # Gaussian: 6 (points float NEAR surfaces, wider radius averages out thickness)
+
+    normal_max_nn: int = 16
+    # Max neighbors for normal estimation.
+    # LiDAR: 16
+    # Gaussian: 30 (more neighbors smooth over thick-band noise)
+
+    consistency_threshold: float = 0.2
+
+    # ── Density pre-check ──
+    density_check_enabled: bool = True
+    # Enable the density warning before preprocessing starts.
+
+    max_point_count: int = 30_000_000
+    # Total point count above which the warning triggers.
+
+    max_spatial_density: Optional[float] = None
+    # Spatial density (pts/m²) threshold. None = disabled.
+    # Research suggests diminishing returns above ~500 pts/m².
+    # Only available for LAS/LAZ (from header) and LCC (quick XYZ read).
+
+    # ── Gaussian-specific ──
+    min_opacity: float = 0.3
+    # Discard splats with opacity below this value.
+    # Only used by GaussianPreprocessingStrategy.
+
+    # ── Adaptive flatness filter (Gaussian only) ──
+    # Starting at flatness_max_initial, the loop tightens the threshold by
+    # flatness_step until aligned_frac ≥ target_aligned_frac, point count
+    # falls below min_point_floor, or flatness_max_min is reached.
+    target_aligned_frac: float = 0.65
+    min_point_floor: int = 250_000
+    flatness_max_initial: float = 0.30
+    flatness_max_min: float = 0.05
+    flatness_step: float = 0.05
+
+    # ── Manhattan-world snap (gated) ──
+    # Snaps normals within tolerance_deg of pure vertical/horizontal to the
+    # corresponding axis. Valid for axis-aligned indoor scans; destructive
+    # for curved walls.
+    manhattan_snap: bool = False
+    manhattan_tolerance_deg: float = 12.0
+
+    # ── Bilateral normal smoothing (gated) ──
+    # Averages each normal with neighbor normals that agree within
+    # bilateral_angle_deg. Pulls mis-oriented splats toward neighborhood
+    # consensus — targets the "bathtub" in the Gaussian alignment histogram.
+    bilateral_smoothing: bool = False
+    bilateral_iterations: int = 2
+    bilateral_angle_deg: float = 20.0
+
+    @classmethod
+    def lidar_defaults(cls) -> "PreprocessingConfig":
+        """Default parameters tuned for LiDAR point clouds (.ply, .las, .laz)."""
+        return cls(
+            voxel_size=0.055,
+            coarse_voxel_size=None,
+            nb_neighbors=16,
+            std_multiplier=2.0,
+            normal_radius_multiplier=4,
+            normal_max_nn=16,
+            consistency_threshold=0.77,
+            density_check_enabled=True,
+            max_point_count=30_000_000,
+            max_spatial_density=None,
+            min_opacity=0.3,
+        )
+
+    @classmethod
+    def gaussian_defaults(cls) -> "PreprocessingConfig":
+        """Default parameters tuned for Gaussian Splatting clouds (.lcc)."""
+        return cls(
+            voxel_size=0.04,
+            coarse_voxel_size=0.025,
+            nb_neighbors=16,
+            std_multiplier=3.0,
+            normal_radius_multiplier=6,
+            normal_max_nn=30,
+            consistency_threshold=0.65,
+            density_check_enabled=True,
+            max_point_count=2_000_000,
+            max_spatial_density=None,
+            min_opacity=0.3,
+            target_aligned_frac=0.65,
+            min_point_floor=250_000,
+            flatness_max_initial=0.30,
+            flatness_max_min=0.05,
+            flatness_step=0.05,
+            manhattan_snap=True,
+            manhattan_tolerance_deg=12.0,
+            bilateral_smoothing=True,
+            bilateral_iterations=2,
+            bilateral_angle_deg=20.0,
+        )
