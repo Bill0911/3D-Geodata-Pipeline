@@ -27,6 +27,17 @@ class SegmentationConfig:
     ceiling_dilation: int = 3
     exclude_outdoor: bool = True
 
+    # ── Floating wall fragment removal (pre-flood-fill) ──
+    # A wall barrier component is removed if ALL of these are true:
+    #  • SHORT: bounding-box max dimension < wall_min_real_length_m
+    #  • ISOLATED: no other wall within wall_min_connection_radius_m
+    # Real walls are typically either long (room walls are metres long) or
+    # connected to other walls at corners/junctions.  Ghost walls from furniture
+    # or RANSAC noise are short, isolated stubs floating inside a room.
+    wall_floating_removal_enabled: bool = True
+    wall_min_real_length_m: float = 1.5         # <1.5 m AND isolated → artifact
+    wall_min_connection_radius_m: float = 0.3   # other wall closer than this → kept
+
     # ── Doorway gap sealing (pre-flood-fill) ──
     doorway_seal_enabled: bool = True
     doorway_seal_min_m: float = 0.5

@@ -27,8 +27,10 @@ At any prompt, typing 'q' / selecting "Quit" aborts the entire pipeline.
 
 import glob
 import os
+import shutil
 import subprocess
 import sys
+import time
 
 # Make sibling packages importable
 _ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -38,7 +40,7 @@ if _ROOT not in sys.path:
 import questionary
 
 from preprocessing import run_preprocessing
-from preprocessing.cli import pick_input_file
+from preprocessing.cli import pick_input_file, pick_preprocessed_file, pick_run_folder
 from preprocessing.evaluate import evaluate_normals
 from ransac.run import detect_storeys_only, run_ransac_on_detected
 from ransac.evaluate import evaluate_ransac
@@ -168,6 +170,39 @@ def _infer_base_name(run_folder: str) -> str:
     return grandparent
 
 
+def _resolve_run_folders(picked: str) -> list:
+    """
+    Turn a user-picked directory into a list of run folders ready for
+    Stage 4 (Region Growing).
+
+    Accepts any of:
+      - a run folder itself (contains *_floor.ply) → [picked]
+      - a single-storey scan folder (contains Run_*/..._floor.ply) → latest Run_*
+      - a multi-storey scan folder (contains Storey_*/Run_*/...) → latest Run_* per storey
+    """
+    if glob.glob(os.path.join(picked, "*_floor.ply")):
+        return [picked]
+
+    storey_dirs = sorted(glob.glob(os.path.join(picked, "Storey_*")))
+    if storey_dirs:
+        folders = []
+        for s in storey_dirs:
+            runs = sorted(glob.glob(os.path.join(s, "Run_*")))
+            runs = [r for r in runs if glob.glob(os.path.join(r, "*_floor.ply"))]
+            if runs:
+                folders.append(runs[-1])
+        if folders:
+            return folders
+
+    runs = sorted(glob.glob(os.path.join(picked, "Run_*")))
+    runs = [r for r in runs if glob.glob(os.path.join(r, "*_floor.ply"))]
+    if runs:
+        return [runs[-1]]
+
+    print(f"\n  ERROR: No run folder with *_floor.ply found under:\n    {picked}")
+    sys.exit(1)
+
+
 def stage_clustering(run_folders: list) -> list:
     """
     Run RANSAC health check then DBSCAN clustering on each run folder.
@@ -275,13 +310,45 @@ def _open_image(path: str):
         print(f"  View manually: {path}")
 
 
+_MODE_LABELS = {
+    "watershed":     "Watershed",
+    "bottleneck_on": "Bottleneck + Voronoi ON",
+    "bottleneck_off": "Bottleneck + Voronoi OFF",
+}
+
+
+def _config_for_mode(mode: str) -> SegmentationConfig:
+    """Build a SegmentationConfig for one of the three comparison modes."""
+    if mode == "watershed":
+        return SegmentationConfig(
+            room_split_mode="watershed",
+            bottleneck_enabled=False,
+            voronoi_enabled=False,
+        )
+    if mode == "bottleneck_on":
+        return SegmentationConfig(
+            room_split_mode="bottleneck",
+            bottleneck_enabled=True,
+            voronoi_enabled=True,
+        )
+    if mode == "bottleneck_off":
+        return SegmentationConfig(
+            room_split_mode="bottleneck",
+            bottleneck_enabled=True,
+            voronoi_enabled=False,
+        )
+    raise ValueError(f"Unknown mode: {mode}")
+
+
 def stage_region_growing(run_folders: list) -> list:
     """
     Run region growing on each run folder with per-storey review.
 
     After each run the room map PNG is opened in the OS image viewer
-    and the user is prompted.  Choosing "re-run" toggles Voronoi and
-    loops back — the prompt keeps appearing until the user accepts.
+    and the user is prompted with a flat menu of the three meaningful
+    mode configurations (Watershed / Bottleneck+Voronoi ON / Bottleneck+
+    Voronoi OFF).  The user can cycle freely between modes until
+    satisfied, then accept to move to the next storey.
     """
     print("\n" + "=" * 65)
     print("  STAGE 4/4 — REGION GROWING (Room Segmentation)")
@@ -292,39 +359,73 @@ def stage_region_growing(run_folders: list) -> list:
         print(f"\n  Folder:    {run_folder}")
         print(f"  Base name: {base_name}")
 
-        voronoi_on = SegmentationConfig().voronoi_enabled  # current default
+        # Start in whichever mode matches the current config default
+        default_cfg = SegmentationConfig()
+        if default_cfg.room_split_mode == "watershed":
+            mode = "watershed"
+        elif default_cfg.voronoi_enabled:
+            mode = "bottleneck_on"
+        else:
+            mode = "bottleneck_off"
+
+        # Track the temporary versioned PNG for this storey so we can
+        # delete it before the next re-run (forces viewer refresh) and
+        # again after accepting (leaves only the canonical _room_map.png).
+        viewer_path = None
 
         while True:
-            config = SegmentationConfig(voronoi_enabled=voronoi_on)
-            voronoi_status = "ON" if voronoi_on else "OFF"
-            print(f"\n  Running Region Growing (Voronoi: {voronoi_status})...")
+            config = _config_for_mode(mode)
+            mode_label = _MODE_LABELS[mode]
+            print(f"\n  Running Region Growing ({mode_label})...")
             result = run_room_segmentation(run_folder, base_name, config=config)
 
-            # Open the room map in the OS image viewer (non-blocking)
+            # Remove the previous temporary viewer file so the next copy
+            # is a fresh filename the OS viewer can't cache.
+            if viewer_path and os.path.isfile(viewer_path):
+                try:
+                    os.remove(viewer_path)
+                except OSError:
+                    pass
+                viewer_path = None
+
+            # Copy the room map to a temporary versioned filename so the
+            # OS image viewer shows a fresh window per run.
             map_path = result.get("map_path")
             if map_path and os.path.isfile(map_path):
+                stem, ext = os.path.splitext(map_path)
+                stamp = time.strftime("%H%M%S")
+                viewer_path = f"{stem}__preview_{mode}_{stamp}{ext}"
+                shutil.copy2(map_path, viewer_path)
                 print(f"\n  Opening room map: {map_path}")
-                _open_image(map_path)
+                _open_image(viewer_path)
 
-            toggle_label = "OFF" if voronoi_on else "ON"
             n_rooms = result["n_rooms"]
             total_area = result["total_area_m2"]
             choice = prompt_choice(
-                f"Region Growing (Voronoi {voronoi_status}): "
+                f"Region Growing ({mode_label}): "
                 f"{n_rooms} room(s), {total_area:.1f} m2 total. "
                 f"Satisfied with the result?",
                 [
-                    ("Yes — accept and continue",                        "accept"),
-                    (f"No — re-run with Voronoi {toggle_label}",         "rerun"),
-                    ("Quit",                                             "quit"),
+                    ("Yes — accept and continue",                    "accept"),
+                    (f"Re-run: {_MODE_LABELS['watershed']}",         "watershed"),
+                    (f"Re-run: {_MODE_LABELS['bottleneck_on']}",     "bottleneck_on"),
+                    (f"Re-run: {_MODE_LABELS['bottleneck_off']}",    "bottleneck_off"),
+                    ("Quit",                                         "quit"),
                 ],
             )
 
             if choice == "accept":
                 break
 
-            # Toggle and loop
-            voronoi_on = not voronoi_on
+            mode = choice  # cycle to chosen mode and loop
+
+        # Cleanup: remove the last temporary preview file so the final
+        # folder contains only the canonical _room_map.png.
+        if viewer_path and os.path.isfile(viewer_path):
+            try:
+                os.remove(viewer_path)
+            except OSError:
+                pass
 
     return run_folders
 
@@ -334,25 +435,54 @@ def main():
     print("  3D GEODATA PIPELINE")
     print("=" * 65)
 
-    raw_file_path = pick_input_file()
-    print(f"  Input: {raw_file_path}")
+    entry = prompt_choice(
+        "Where would you like to start?",
+        [
+            ("Start from Preprocessing (raw cloud)",                 "preprocess"),
+            ("Continue from RANSAC (already-preprocessed .ply)",     "ransac"),
+            ("Continue from Region Growing (existing run folder)",   "region"),
+            ("Quit",                                                  "quit"),
+        ],
+    )
 
-    preprocessed_path = stage_preprocessing(raw_file_path)
-    run_folders = stage_ransac(preprocessed_path)
+    raw_file_path = None
+    preprocessed_path = None
 
-    run_folders = stage_clustering(run_folders)
-    if run_folders is None:
-        print("\n  Pipeline stopped — no storeys to process.")
-        return
+    if entry == "preprocess":
+        raw_file_path = pick_input_file()
+        print(f"  Input: {raw_file_path}")
+        preprocessed_path = stage_preprocessing(raw_file_path)
+        run_folders = stage_ransac(preprocessed_path)
+        run_folders = stage_clustering(run_folders)
+        if run_folders is None:
+            print("\n  Pipeline stopped — no storeys to process.")
+            return
+    elif entry == "ransac":
+        preprocessed_path = pick_preprocessed_file()
+        print(f"  Preprocessed input: {preprocessed_path}")
+        run_folders = stage_ransac(preprocessed_path)
+        run_folders = stage_clustering(run_folders)
+        if run_folders is None:
+            print("\n  Pipeline stopped — no storeys to process.")
+            return
+    else:  # "region"
+        picked = pick_run_folder()
+        print(f"  Picked folder: {picked}")
+        run_folders = _resolve_run_folders(picked)
+        print(f"  Resolved {len(run_folders)} run folder(s):")
+        for f in run_folders:
+            print(f"    → {f}")
 
     stage_region_growing(run_folders)
 
     print("\n" + "=" * 65)
     print("  PIPELINE COMPLETE")
     print("=" * 65)
-    print(f"  Input:         {raw_file_path}")
-    print(f"  Preprocessed:  {preprocessed_path}")
-    print(f"  RANSAC outputs:")
+    if raw_file_path is not None:
+        print(f"  Input:         {raw_file_path}")
+    if preprocessed_path is not None:
+        print(f"  Preprocessed:  {preprocessed_path}")
+    print(f"  Run folders:")
     for folder in run_folders:
         print(f"    → {folder}")
 

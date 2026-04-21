@@ -729,6 +729,55 @@ def _build_grids(structural_2d, floor_2d, wall_2d, grid_res, config):
     return envelope_filled, floor_grid, wall_barrier, grid_info
 
 
+def _remove_floating_wall_fragments(wall_barrier, grid_info, grid_res, config):
+    """
+    Remove wall-barrier connected components that are both short and isolated.
+    Real walls are either long (metres) or connected to other walls at corners.
+    Short stubs floating alone inside a room come from furniture mis-classified
+    as walls or from REST-augmentation noise — they create false room splits.
+    """
+    if not config.wall_floating_removal_enabled:
+        return wall_barrier
+
+    struct_8conn = grid_info['struct_8conn']
+    wall_labels, n_walls = ndimage.label(wall_barrier, structure=struct_8conn)
+    if n_walls == 0:
+        return wall_barrier
+
+    min_length_cells   = config.wall_min_real_length_m / grid_res
+    connection_radius  = max(2, int(config.wall_min_connection_radius_m / grid_res))
+
+    removed = np.zeros_like(wall_barrier)
+    n_removed = 0
+    n_removed_cells = 0
+
+    for wid in range(1, n_walls + 1):
+        wall_comp = (wall_labels == wid)
+
+        rr, cc = np.where(wall_comp)
+        length_cells = max(rr.max() - rr.min(), cc.max() - cc.min()) + 1
+        if length_cells >= min_length_cells:
+            continue   # long enough to be real
+
+        dilated = ndimage.binary_dilation(
+            wall_comp, struct_8conn, iterations=connection_radius
+        )
+        if np.any(dilated & wall_barrier & ~wall_comp):
+            continue   # connected to another wall → keep
+
+        removed |= wall_comp
+        n_removed += 1
+        n_removed_cells += int(np.sum(wall_comp))
+
+    if n_removed > 0:
+        print(f"  Floating wall removal: {n_removed} fragments removed "
+              f"({n_removed_cells} cells, min length "
+              f"{config.wall_min_real_length_m:.2f} m)")
+    else:
+        print("  Floating wall removal: no fragments found")
+    return wall_barrier & ~removed
+
+
 def _ray_dist_to_wall(r0, c0, dr, dc, wall_barrier, max_cells):
     """Steps from (r0,c0) in direction (dr,dc) until hitting a wall or max_cells."""
     rows, cols = wall_barrier.shape
@@ -860,16 +909,26 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
 
 
 def _compute_apartment_interior(envelope_filled, floor_grid, wall_barrier,
-                                grid_info, config):
+                                grid_info, config, ceiling_grid=None):
     """
-    Flood-fill through envelope minus walls, seeded by floor points.
-    Returns apartment_interior grid.
+    Flood-fill through envelope minus walls, seeded by floor AND ceiling points.
+    Ceiling is used as an additional seed so rooms with furniture-occluded floors
+    (bathrooms, storage, cluttered bedrooms) are still reached by the flood-fill.
+    Returns (apartment_interior, floor_seed) grids.
     """
     struct_8conn = grid_info['struct_8conn']
     floodable = envelope_filled & ~wall_barrier
 
+    # Seed from floor AND ceiling — ceiling is rarely occluded so it reaches
+    # rooms whose floor points were blocked by furniture.
+    seed_source = floor_grid.copy()
+    n_ceiling_seed = 0
+    if ceiling_grid is not None and np.any(ceiling_grid):
+        seed_source = seed_source | ceiling_grid
+        n_ceiling_seed = int(np.sum(ceiling_grid & ~floor_grid))
+
     floor_seed = ndimage.binary_dilation(
-        floor_grid, struct_8conn, iterations=config.floor_seed_dilation
+        seed_source, struct_8conn, iterations=config.floor_seed_dilation
     )
     seed_cells = floor_seed & floodable
 
@@ -882,6 +941,8 @@ def _compute_apartment_interior(envelope_filled, floor_grid, wall_barrier,
             apartment_interior = apartment_interior | component_mask
 
     n_interior = np.sum(apartment_interior)
+    if n_ceiling_seed > 0:
+        print(f"  Seed: floor + ceiling ({n_ceiling_seed:,} ceiling-only cells)")
     print(f"  Interior cells:        {n_interior:,} "
           f"(~= {n_interior * (1)**2:.2f} m2)")
 
@@ -2063,16 +2124,36 @@ def run_room_segmentation(run_folder, base_name, config=None):
         print(f"    Checked: {os.path.join(run_folder, f'{base_name}_rest.ply')}")
         print(f"    Checked: {os.path.join(run_folder, f'{base_name}_rest_clustered.ply')}")
 
+    # ── Remove floating ghost-wall fragments ──
+    print("\n  Removing floating wall fragments...")
+    wall_barrier = _remove_floating_wall_fragments(
+        wall_barrier, grid_info, grid_res, config
+    )
+
     # ── Seal doorway gaps before flood-fill ──
     print("\n  Sealing doorway gaps...")
     doorway_seal = _seal_doorway_gaps(wall_barrier, grid_res, config)
     if np.any(doorway_seal):
         wall_barrier = wall_barrier | doorway_seal
 
+    # ── Load ceiling (used as additional flood-fill seed + coverage signal) ──
+    ceiling_grid = None
+    ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    if os.path.exists(ceiling_path):
+        ceiling_pcd = load_point_cloud(ceiling_path)
+        ceiling_pts = np.asarray(ceiling_pcd.points)[:, horiz_axes]
+        ceiling_grid = points_to_grid(
+            ceiling_pts, grid_info['origin'], grid_res,
+            grid_info['rows'], grid_info['cols']
+        )
+
     # ── Compute apartment interior ──
+    # Seeded by floor AND ceiling points so rooms whose floors are blocked by
+    # furniture still get reached by the flood-fill.
     print("\n  Computing apartment interior (flood-fill through envelope)...")
     apartment_interior, floor_seed = _compute_apartment_interior(
-        envelope_filled, floor_grid, wall_barrier, grid_info, config
+        envelope_filled, floor_grid, wall_barrier, grid_info, config,
+        ceiling_grid=ceiling_grid
     )
 
     # ── Floor coverage constraint: remove phantom interior ──
@@ -2088,18 +2169,10 @@ def run_room_segmentation(run_folder, base_name, config=None):
             floor_grid, struct_8conn, iterations=coverage_iters
         )
 
-        # Load ceiling for additional coverage signal
         structural_coverage = floor_coverage
-        ceiling_path_cov = os.path.join(run_folder, f"{base_name}_ceiling.ply")
-        if os.path.exists(ceiling_path_cov):
-            ceiling_pcd_cov = load_point_cloud(ceiling_path_cov)
-            ceiling_pts_cov = np.asarray(ceiling_pcd_cov.points)[:, horiz_axes]
-            ceiling_grid_cov = points_to_grid(
-                ceiling_pts_cov, grid_info['origin'], grid_res,
-                grid_info['rows'], grid_info['cols']
-            )
+        if ceiling_grid is not None and np.any(ceiling_grid):
             ceiling_coverage_cov = ndimage.binary_dilation(
-                ceiling_grid_cov, struct_8conn, iterations=coverage_iters
+                ceiling_grid, struct_8conn, iterations=coverage_iters
             )
             structural_coverage = floor_coverage | ceiling_coverage_cov
             print(f"  Coverage filter: using floor + ceiling signals "

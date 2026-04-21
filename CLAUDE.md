@@ -146,7 +146,7 @@ When a problem belongs to a specific stage (Preprocessing / RANSAC / DBSCAN Clus
 
 ## Version Control
 
-When commiting code, name the commit meaningfully so that Gemma 4 (other employees) can follow git history to update my work report.
+When commiting code, name the commit meaningfully so that other agents can follow git history to update my work report.
 
 ## Self-Confidence
 
