@@ -41,10 +41,10 @@ class SegmentationConfig:
     # ── Doorway gap sealing (pre-flood-fill) ──
     doorway_seal_enabled: bool = True
     doorway_seal_min_m: float = 0.5
-    doorway_seal_max_m: float = 2.0
-    doorway_seal_cos_thresh: float = 0.85
+    doorway_seal_max_m: float = 1.4
+    doorway_seal_cos_thresh: float = 0.95
     doorway_seal_min_room_depth_m: float = 1.0
-    doorway_seal_max_room_depth_m: float = 15.0
+    doorway_seal_max_room_depth_m: float = 7.0
 
     # ── Bottleneck detection ── DISABLED
     bottleneck_enabled: bool = False
