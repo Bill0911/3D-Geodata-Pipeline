@@ -26,6 +26,29 @@ if _SEGMENTATION_DIR not in _sys.path:
     _sys.path.insert(0, _SEGMENTATION_DIR)
 RANDOM_SEED = 35
 
+# Verbose per-iteration diagnostics (per-plane accept/reject, per-cluster
+# normal-filter kept/rejected counts, per-bin / per-wall filter details).
+# These are noisy and only useful when debugging. Enable with:
+#     export PIPELINE_DEBUG=1     (or set PIPELINE_DEBUG=1 on Windows)
+_DEBUG = os.environ.get("PIPELINE_DEBUG", "").lower() in ("1", "true", "yes", "on")
+
+def _dprint(*args, **kwargs):
+    """Print only when PIPELINE_DEBUG is set. Use for inner-loop diagnostics."""
+    if _DEBUG:
+        print(*args, **kwargs)
+
+
+# Sentinel prefix recognised by the Claude-Code-style reporter in
+# ``pipeline_ui``. Lines starting with this prefix are intercepted and
+# surfaced as sub-bullets under the active reporter stage. Everything else
+# is routed to the stage log file and never reaches the terminal.
+_UI_MARKER = "\x1eUI\x1e"
+
+def _ui(msg: str) -> None:
+    """Emit a reporter sub-bullet from inside a stage module."""
+    print(f"{_UI_MARKER}{msg}", flush=True)
+
+
 @dataclass
 class PipelineConfig:
     """All pipeline parameters in a single picklable object."""
@@ -193,22 +216,22 @@ def extract_planes(pcd_input, ransac_threshold, dbscan_eps,
         if reference_height is None:
             reference_height = median_height
             planes.append((plane_model, refined_cloud))
-            print(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
+            _dprint(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
                   f"height={median_height:.3f} (REFERENCE)")
         else:
             deviation = abs(median_height - reference_height)
 
             if deviation <= max_height_deviation:
                 planes.append((plane_model, refined_cloud))
-                print(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
+                _dprint(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
                       f"height={median_height:.3f} (dev={deviation:.3f}m OK)")
             elif _is_connected_to_any(refined_cloud, planes, connectivity_radius):
                 planes.append((plane_model, refined_cloud))
-                print(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
+                _dprint(f"  {name} plane {len(planes)}: {len(plane_points):,} pts, "
                       f"height={median_height:.3f} (CONNECTED)")
             else:
                 rejected_planes.append((plane_model, refined_cloud))
-                print(f"  {name} REJECTED: {len(plane_points):,} pts, "
+                _dprint(f"  {name} REJECTED: {len(plane_points):,} pts, "
                       f"height={median_height:.3f} (dev={deviation:.3f}m)")
 
     return planes, remaining, rejected_planes
@@ -275,8 +298,8 @@ def filter_inliers_by_normal(inlier_cloud, plane_model,
         np.where(~aligned_mask)[0].tolist())
 
     if n_misaligned > 0:
-        print(f"      Normal filter: kept {np.sum(aligned_mask):,}, "
-              f"rejected {n_misaligned:,} misaligned pts")
+        _dprint(f"      Normal filter: kept {np.sum(aligned_mask):,}, "
+                f"rejected {n_misaligned:,} misaligned pts")
 
     return aligned_cloud, misaligned_cloud
 
@@ -422,7 +445,7 @@ def detect_walls_single_pass(pcd_input, ransac_threshold, dbscan_eps,
             remaining = outlier_cloud
             consecutive_rejections += 1
             if consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS:
-                print(f"    {consecutive_rejections} consecutive rejections → ending pass "
+                _dprint(f"    {consecutive_rejections} consecutive rejections → ending pass "
                       f"(quarantined {len(np.asarray(quarantined.points)):,} pts)")
                 break
             continue
@@ -484,9 +507,9 @@ def detect_walls_single_pass(pcd_input, ransac_threshold, dbscan_eps,
                     reject_reasons.append("floating")
                 if not is_wide_enough:
                     reject_reasons.append(f"narrow({horiz_width:.2f}m)")
-                print(f"    Non-wall cluster: {len(cluster_pts):,} pts, "
-                      f"span: {ch_span:.2f}m, width: {horiz_width:.2f}m "
-                      f"[{', '.join(reject_reasons)}] → remaining")
+                _dprint(f"    Non-wall cluster: {len(cluster_pts):,} pts, "
+                        f"span: {ch_span:.2f}m, width: {horiz_width:.2f}m "
+                        f"[{', '.join(reject_reasons)}] → remaining")
 
         # Noise points
         noise_mask = labels < 0
@@ -514,11 +537,11 @@ def detect_walls_single_pass(pcd_input, ransac_threshold, dbscan_eps,
             combined_span = (all_pts[:, vertical_axis].max() -
                              all_pts[:, vertical_axis].min()) if len(all_pts) > 0 else 0
             furniture_surfaces.append((plane_model, refined_cloud, combined_span))
-            print(f"    Pending furniture: {best_size:,} pts, "
-                  f"span: {combined_span:.2f}m")
+            _dprint(f"    Pending furniture: {best_size:,} pts, "
+                    f"span: {combined_span:.2f}m")
 
     if len(np.asarray(quarantined.points)) > 0:
-        print(f"    Returning {len(np.asarray(quarantined.points)):,} "
+        _dprint(f"    Returning {len(np.asarray(quarantined.points)):,} "
               f"quarantined pts to remaining")
         remaining = remaining + quarantined
 
@@ -538,7 +561,7 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
     all_normals = np.asarray(pcd_input.normals)
 
     if len(all_points) < min_plane_size or len(all_normals) != len(all_points):
-        print(f"    Not enough points for normal-clustered detection")
+        _dprint(f"    Not enough points for normal-clustered detection")
         return [], [], [], pcd_input
 
     min_height_span = height_range * height_span_ratio
@@ -554,7 +577,7 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
     consumed = np.zeros(len(all_points), dtype=bool)
 
     n_bins_with_points = sum(1 for _, c in bin_counts if c >= min_plane_size)
-    print(f"    Normal bins: {n_bins_with_points} groups with >= {min_plane_size} pts")
+    _dprint(f"    Normal bins: {n_bins_with_points} groups with >= {min_plane_size} pts")
 
     for bin_val, bin_count in bin_counts:
         if bin_count < min_plane_size:
@@ -568,7 +591,7 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
 
         bin_cloud = pcd_input.select_by_index(bin_indices.tolist())
         azimuth_deg = bin_val * bin_width_deg
-        print(f"    Bin ~{azimuth_deg:>3d}°: {len(bin_indices):,} pts", end="")
+        _dprint(f"    Bin ~{azimuth_deg:>3d}°: {len(bin_indices):,} pts", end="")
 
         walls_in_bin = 0
 
@@ -670,7 +693,7 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
                         cluster_idx.tolist())
                     non_wall_cloud = non_wall_cloud + cluster_cloud
                     if not is_wide_enough and ch_span >= min_height_span:
-                        print(f"      Rejected: {len(cluster_pts):,} pts, "
+                        _dprint(f"      Rejected: {len(cluster_pts):,} pts, "
                               f"span {ch_span:.2f}m, width {horiz_width:.2f}m "
                               f"[narrow → likely furniture]")
 
@@ -684,9 +707,9 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
             bin_cloud = outlier_cloud + non_wall_cloud + misaligned_cloud
 
         if walls_in_bin > 0:
-            print(f" → {walls_in_bin} wall(s)")
+            _dprint(f" → {walls_in_bin} wall(s)")
         else:
-            print(f" → 0 walls")
+            _dprint(f" → 0 walls")
 
     # Build remaining from unconsumed points
     remaining_indices = np.where(~consumed)[0]
@@ -896,7 +919,7 @@ def detect_adjacent_walls(walls, wall_plane_models, remaining,
                     consumed_indices.add(ci)
 
             angle_deg = np.degrees(np.arccos(np.clip(cos_angle, -1, 1)))
-            print(f"    L-wall near wall {wall_idx}: {best_size:,} pts, "
+            _dprint(f"    L-wall near wall {wall_idx}: {best_size:,} pts, "
                   f"span {ch_span:.2f}m, width {horiz_width:.2f}m, "
                   f"angle={angle_deg:.0f}°")
 
@@ -1008,11 +1031,11 @@ def furniture_extraction(walls, wall_plane_models, dbscan_eps,
 
             if is_connected and is_small:
                 wall_indices.extend(c['indices'].tolist())
-                print(f"      Wall {wall_idx}: fragment ({c['size']} pts, "
+                _dprint(f"      Wall {wall_idx}: fragment ({c['size']} pts, "
                       f"span {c['height_span']:.2f}m) → kept as wall")
             else:
                 furniture_indices.extend(c['indices'].tolist())
-                print(f"      Wall {wall_idx}: furniture ({c['size']:,} pts, "
+                _dprint(f"      Wall {wall_idx}: furniture ({c['size']:,} pts, "
                       f"span {c['height_span']:.2f}m, "
                       f"connected={is_connected}) → extracted")
 
@@ -1025,7 +1048,7 @@ def furniture_extraction(walls, wall_plane_models, dbscan_eps,
             extracted_furniture = extracted_furniture + furniture_cloud
             total_extracted += len(furniture_indices)
 
-    print(f"    EXTRACTED FEATURES: {total_extracted:,} POINTS")
+    _dprint(f"    EXTRACTED FEATURES: {total_extracted:,} POINTS")
     return cleaned_walls, cleaned_models, extracted_furniture
 
 
@@ -1108,7 +1131,7 @@ def filter_parallel_furniture(walls, wall_plane_models, vertical_axis,
                         continue  # sub-room wall, not furniture
 
                 is_furniture[i] = True
-                print(f"      Wall {i}: parallel to wall {j} "
+                _dprint(f"      Wall {i}: parallel to wall {j} "
                       f"(dist={dist:.2f}m, span {spans[i]:.2f}m vs "
                       f"{spans[j]:.2f}m) → furniture [shorter]")
                 break
@@ -1121,7 +1144,7 @@ def filter_parallel_furniture(walls, wall_plane_models, vertical_axis,
             if (width_ratio < max_width_ratio and widths[j] > widths[i]
                     and widths[i] < 1.5 and dist >= 0.30):
                 is_furniture[i] = True
-                print(f"      Wall {i}: parallel to wall {j} "
+                _dprint(f"      Wall {i}: parallel to wall {j} "
                       f"(dist={dist:.2f}m, width {widths[i]:.2f}m vs "
                       f"{widths[j]:.2f}m) → furniture [narrower]")
                 break
@@ -1141,7 +1164,7 @@ def filter_parallel_furniture(walls, wall_plane_models, vertical_axis,
 
     n_furn_pts = len(np.asarray(furniture.points))
     if n_removed > 0:
-        print(f"    Parallel furniture filter: removed {n_removed} surfaces "
+        _dprint(f"    Parallel furniture filter: removed {n_removed} surfaces "
               f"({n_furn_pts:,} pts)")
 
     return cleaned_walls, cleaned_models, furniture
@@ -1165,7 +1188,7 @@ def filter_furniture_by_horizontal_cap(walls, wall_plane_models, rest_cloud,
     rest_normals = np.asarray(rest_cloud.normals)
 
     if len(rest_points) == 0 or len(rest_normals) != len(rest_points):
-        print(f"    Horizontal cap filter: no REST data available")
+        _dprint(f"    Horizontal cap filter: no REST data available")
         return walls, wall_plane_models, o3d.geometry.PointCloud()
 
     # Pre-filter REST to horizontal surfaces (near-vertical normals = table tops)
@@ -1174,7 +1197,7 @@ def filter_furniture_by_horizontal_cap(walls, wall_plane_models, rest_cloud,
     horiz_pts = rest_points[horiz_surface_mask]
 
     if len(horiz_pts) < min_cap_points:
-        print(f"    Horizontal cap filter: too few horizontal surface points "
+        _dprint(f"    Horizontal cap filter: too few horizontal surface points "
               f"({len(horiz_pts)})")
         return walls, wall_plane_models, o3d.geometry.PointCloud()
 
@@ -1225,13 +1248,13 @@ def filter_furniture_by_horizontal_cap(walls, wall_plane_models, rest_cloud,
             cap_spread = np.ptp(close_cap_pts[:, horiz_axes], axis=0).max()
 
             if cap_spread > 1.0:
-                print(f"      Wall {i}: cap is a local ceiling "
+                _dprint(f"      Wall {i}: cap is a local ceiling "
                       f"(spread={cap_spread:.2f}m, {cap_count} pts, "
                       f"top={wall_top:.2f}) → kept")
                 continue
 
             is_furniture[i] = True
-            print(f"      Wall {i}: horizontal cap detected "
+            _dprint(f"      Wall {i}: horizontal cap detected "
                   f"({cap_count} cap pts, spread={cap_spread:.2f}m, "
                   f"span {wall_span:.2f}m, "
                   f"top={wall_top:.2f}) → furniture")
@@ -1251,10 +1274,10 @@ def filter_furniture_by_horizontal_cap(walls, wall_plane_models, rest_cloud,
 
     n_furn_pts = len(np.asarray(furniture.points))
     if n_removed > 0:
-        print(f"    Horizontal cap filter: removed {n_removed} surfaces "
+        _dprint(f"    Horizontal cap filter: removed {n_removed} surfaces "
               f"({n_furn_pts:,} pts)")
     else:
-        print(f"    Horizontal cap filter: no furniture detected")
+        _dprint(f"    Horizontal cap filter: no furniture detected")
 
     return cleaned_walls, cleaned_models, furniture
 
@@ -1298,20 +1321,20 @@ def filter_ceiling_fixtures(walls, wall_plane_models, vertical_axis,
         # max_span prevents removing real walls that are slightly short.
         if reaches_ceiling and not reaches_floor and wall_span < max_span:
             is_fixture[i] = True
-            print(f"      Wall {i}: ceiling fixture "
+            _dprint(f"      Wall {i}: ceiling fixture "
                   f"(span {wall_span:.2f}m, bottom={wall_bottom:.2f}, "
                   f"top={wall_top:.2f}) → furniture")
         # Floating object: reaches NEITHER floor nor ceiling — people,
         # hanging decorations, mid-air scan noise
         elif not reaches_ceiling and not reaches_floor:
             is_fixture[i] = True
-            print(f"      Wall {i}: floating object "
+            _dprint(f"      Wall {i}: floating object "
                   f"(span {wall_span:.2f}m, bottom={wall_bottom:.2f}, "
                   f"top={wall_top:.2f}) → furniture")
         else:
             # Debug: show why walls near ceiling weren't flagged
             if reaches_ceiling and not reaches_floor:
-                print(f"      Wall {i}: reaches ceiling but span too large "
+                _dprint(f"      Wall {i}: reaches ceiling but span too large "
                       f"({wall_span:.2f}m > {max_span:.2f}m, "
                       f"bottom={wall_bottom:.2f}, top={wall_top:.2f}, "
                       f"{len(pts)} pts)")
@@ -1331,10 +1354,10 @@ def filter_ceiling_fixtures(walls, wall_plane_models, vertical_axis,
 
     n_furn_pts = len(np.asarray(furniture.points))
     if n_removed > 0:
-        print(f"    Ceiling fixture filter: removed {n_removed} surfaces "
+        _dprint(f"    Ceiling fixture filter: removed {n_removed} surfaces "
               f"({n_furn_pts:,} pts)")
     else:
-        print(f"    Ceiling fixture filter: no fixtures detected")
+        _dprint(f"    Ceiling fixture filter: no fixtures detected")
 
     return cleaned_walls, cleaned_models, furniture
 
@@ -1378,13 +1401,13 @@ def filter_non_planar_surfaces(walls, wall_plane_models, config):
 
         if roughness > max_roughness:
             is_non_planar[i] = True
-            print(f"      Wall {i}: non-planar surface "
+            _dprint(f"      Wall {i}: non-planar surface "
                   f"(roughness={roughness:.3f}m > {max_roughness:.3f}m, "
                   f"thickness={thickness:.3f}m, {len(pts):,} pts) → furniture")
         else:
             # Debug: show roughness for walls that pass
             if roughness > max_roughness * 0.7:
-                print(f"      Wall {i}: borderline roughness "
+                _dprint(f"      Wall {i}: borderline roughness "
                       f"({roughness:.3f}m, threshold={max_roughness:.3f}m, "
                       f"{len(pts):,} pts)")
 
@@ -1403,10 +1426,10 @@ def filter_non_planar_surfaces(walls, wall_plane_models, config):
 
     n_furn_pts = len(np.asarray(furniture.points))
     if n_removed > 0:
-        print(f"    Surface roughness filter: removed {n_removed} surfaces "
+        _dprint(f"    Surface roughness filter: removed {n_removed} surfaces "
               f"({n_furn_pts:,} pts)")
     else:
-        print(f"    Surface roughness filter: all surfaces planar")
+        _dprint(f"    Surface roughness filter: all surfaces planar")
 
     return cleaned_walls, cleaned_models, furniture
 
@@ -1565,7 +1588,7 @@ def detect_small_walls(pcd_input, ransac_threshold, dbscan_eps,
                 wall_models.append(plane_model)
                 n_recovered += 1
 
-                print(f"    Recovered small wall: {len(cluster_pts):,} pts, "
+                _dprint(f"    Recovered small wall: {len(cluster_pts):,} pts, "
                       f"span {ch_span:.2f}m, width {horiz_width:.2f}m, "
                       f"thickness {thickness:.3f}m")
 
@@ -1590,9 +1613,9 @@ def detect_small_walls(pcd_input, ransac_threshold, dbscan_eps,
     remaining = pcd_input.select_by_index(remaining_indices.tolist())
 
     if n_recovered > 0:
-        print(f"    SMALL WALL RECOVERY: {n_recovered} wall(s) recovered")
+        _dprint(f"    SMALL WALL RECOVERY: {n_recovered} wall(s) recovered")
     else:
-        print(f"    SMALL WALL RECOVERY: no additional walls found")
+        _dprint(f"    SMALL WALL RECOVERY: no additional walls found")
 
     return walls, wall_models, remaining
 
@@ -1670,7 +1693,7 @@ def recover_wall_clusters(pcd_input, ransac_threshold, vertical_axis,
     labels = np.array(pcd_input.cluster_dbscan(eps=eps, min_points=10))
 
     if len(labels) == 0 or labels.max() < 0:
-        print(f"    SPATIAL CLUSTER RECOVERY: no clusters found")
+        _dprint(f"    SPATIAL CLUSTER RECOVERY: no clusters found")
         return [], [], pcd_input
 
     walls = []
@@ -1775,7 +1798,7 @@ def recover_wall_clusters(pcd_input, ransac_threshold, vertical_axis,
 
         local_str = (f", LOCAL ceiling @ {local_ceiling_h:.2f}m"
                      if use_local_ref else "")
-        print(f"    Recovered wall cluster: {len(inliers):,} pts "
+        _dprint(f"    Recovered wall cluster: {len(inliers):,} pts "
               f"(of {len(cluster_pts):,}), "
               f"span {ch_span:.2f}m, width {horiz_width:.2f}m, "
               f"thickness {thickness:.3f}m, planarity {inlier_ratio:.0%}"
@@ -1785,9 +1808,9 @@ def recover_wall_clusters(pcd_input, ransac_threshold, vertical_axis,
     remaining = pcd_input.select_by_index(remaining_indices.tolist())
 
     if n_recovered > 0:
-        print(f"    SPATIAL CLUSTER RECOVERY: {n_recovered} wall(s) recovered")
+        _dprint(f"    SPATIAL CLUSTER RECOVERY: {n_recovered} wall(s) recovered")
     else:
-        print(f"    SPATIAL CLUSTER RECOVERY: no additional walls found")
+        _dprint(f"    SPATIAL CLUSTER RECOVERY: no additional walls found")
 
     return walls, wall_models, remaining
 
@@ -1908,7 +1931,7 @@ def extract_walls_from_rest_clusters(pcd_input, ransac_threshold, dbscan_eps,
             # (approximate: mark all cluster points as partially consumed)
             consumed[cluster_mask] = True
 
-            print(f"    REST cluster wall: {len(inliers):,} pts "
+            _dprint(f"    REST cluster wall: {len(inliers):,} pts "
                   f"(of {len(cluster_pts):,} cluster), "
                   f"span {p_span:.2f}m, width {horiz_width:.2f}m, "
                   f"thickness {thickness:.3f}m")
@@ -1933,9 +1956,9 @@ def extract_walls_from_rest_clusters(pcd_input, ransac_threshold, dbscan_eps,
         # we only mark clusters consumed if at least one wall was extracted.
 
     if n_recovered > 0:
-        print(f"    REST CLUSTER WALL EXTRACTION: {n_recovered} wall(s) recovered")
+        _dprint(f"    REST CLUSTER WALL EXTRACTION: {n_recovered} wall(s) recovered")
     else:
-        print(f"    REST CLUSTER WALL EXTRACTION: no walls found in large clusters")
+        _dprint(f"    REST CLUSTER WALL EXTRACTION: no walls found in large clusters")
 
     return walls, wall_models, remaining
 
@@ -1978,7 +2001,7 @@ def split_thick_walls(walls, wall_plane_models, remaining,
             cleaned_models.append(plane_model)
             continue
 
-        print(f"    Wall {wall_idx}: thickness {thickness:.3f}m "
+        _dprint(f"    Wall {wall_idx}: thickness {thickness:.3f}m "
               f"> {max_wall_thickness}m → splitting")
         n_split += 1
 
@@ -2003,7 +2026,7 @@ def split_thick_walls(walls, wall_plane_models, remaining,
                        sorted_dists[best_gap_idx + 1]) / 2
 
         if best_gap_size < min_gap:
-            print(f"      No clear gap (best {best_gap_size:.3f}m) → keeping")
+            _dprint(f"      No clear gap (best {best_gap_size:.3f}m) → keeping")
             cleaned_walls.append(wall_cloud)
             cleaned_models.append(plane_model)
             continue
@@ -2070,7 +2093,7 @@ def split_thick_walls(walls, wall_plane_models, remaining,
                     cleaned_walls.append(layer_cloud)
                     cleaned_models.append(plane_model)
                     any_kept = True
-                print(f"      Layer {name}: KEPT ({n_pts:,} pts)")
+                _dprint(f"      Layer {name}: KEPT ({n_pts:,} pts)")
             else:
                 rejected_total = rejected_total + layer_cloud
                 n_rejected_layers += 1
@@ -2081,7 +2104,7 @@ def split_thick_walls(walls, wall_plane_models, remaining,
                     reason.append(f"short({lh_span:.2f}m)")
                 if layer_width < MIN_WALL_WIDTH:
                     reason.append(f"narrow({layer_width:.2f}m)")
-                print(f"      Layer {name}: REJECTED ({n_pts:,} pts, "
+                _dprint(f"      Layer {name}: REJECTED ({n_pts:,} pts, "
                       f"{', '.join(reason)})")
 
         if not any_kept:
@@ -2092,7 +2115,7 @@ def split_thick_walls(walls, wall_plane_models, remaining,
     if n_rejected_pts > 0:
         remaining = remaining + rejected_total
 
-    print(f"    Thickness: {len(walls)} walls, split {n_split}, "
+    _dprint(f"    Thickness: {len(walls)} walls, split {n_split}, "
           f"rejected {n_rejected_layers} layers ({n_rejected_pts:,} pts)")
 
     return cleaned_walls, cleaned_models, remaining
@@ -2115,10 +2138,10 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     all_furniture = []
     remaining = pcd_input
 
-    print(f"\nDETECTING WALLS...")
+    _ui("Detecting walls")
 
     # ── PASS 1: standard RANSAC (strict) ──
-    print(f"\n    --- PASS 1: STRICT ({height_span_strict * 100:.0f}%) ---")
+    _ui(f"  PASS 1: Strict ({height_span_strict * 100:.0f}%)")
     walls_p1, models_p1, furn_p1, remaining = detect_walls_single_pass(
         remaining, ransac_threshold, dbscan_eps,
         vertical_axis, height_min, height_range,
@@ -2127,15 +2150,15 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     all_walls.extend(walls_p1)
     all_wall_plane_models.extend(models_p1)
     all_furniture.extend(furn_p1)
-    print(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
+    _dprint(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
 
-    print(f"\n    --- FIRST RECOVERY ---")
+    _dprint(f"\n    --- FIRST RECOVERY ---")
     all_walls, remaining = recover_wall_points_iterative(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, spatial_proximity_radius)
 
     # L-wall adjacency sweep
-    print(f"\n    --- L-WALL ADJACENCY SWEEP (post pass 1) ---")
+    _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (post pass 1) ---")
     all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, dbscan_eps,
@@ -2146,7 +2169,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
         num_iterations=num_iterations)
 
     # ── PASS 2: normal-clustered (medium) ──
-    print(f"\n    --- PASS 2: NORMAL-CLUSTERED MEDIUM ({height_span_medium * 100:.0f}%) ---")
+    _ui(f"  PASS 2: Normal-clustered medium ({height_span_medium * 100:.0f}%)")
     walls_nc, models_nc, furn_nc, remaining = detect_walls_normal_clustered(
         remaining, ransac_threshold, dbscan_eps,
         vertical_axis, height_min, height_range,
@@ -2158,15 +2181,15 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     all_walls.extend(walls_nc)
     all_wall_plane_models.extend(models_nc)
     all_furniture.extend(furn_nc)
-    print(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
+    _dprint(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
 
-    print(f"\n    --- SECOND RECOVERY ---")
+    _dprint(f"\n    --- SECOND RECOVERY ---")
     all_walls, remaining = recover_wall_points_iterative(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, spatial_proximity_radius)
 
     # ── PASS 3: normal-clustered (relaxed) ──
-    print(f"\n    --- PASS 3: NORMAL-CLUSTERED RELAXED ({height_span_relaxed * 100:.0f}%) ---")
+    _ui(f"  PASS 3: Normal-clustered relaxed ({height_span_relaxed * 100:.0f}%)")
     walls_nc2, models_nc2, furn_nc2, remaining = detect_walls_normal_clustered(
         remaining, ransac_threshold, dbscan_eps,
         vertical_axis, height_min, height_range,
@@ -2178,15 +2201,15 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     all_walls.extend(walls_nc2)
     all_wall_plane_models.extend(models_nc2)
     all_furniture.extend(furn_nc2)
-    print(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
+    _dprint(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
 
-    print(f"\n    --- THIRD RECOVERY ---")
+    _dprint(f"\n    --- THIRD RECOVERY ---")
     all_walls, remaining = recover_wall_points_iterative(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, spatial_proximity_radius)
 
     # Final L-wall adjacency
-    print(f"\n    --- L-WALL ADJACENCY SWEEP (final) ---")
+    _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (final) ---")
     all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, dbscan_eps,
@@ -2198,7 +2221,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
 
     # ── SMALL WALL RECOVERY ──
     if config.small_wall_recovery_enabled:
-        print(f"\n    --- SMALL WALL RECOVERY (≥{config.small_wall_height_span_ratio*100:.0f}% height, "
+        _dprint(f"\n    --- SMALL WALL RECOVERY (≥{config.small_wall_height_span_ratio*100:.0f}% height, "
               f"≤{config.small_wall_max_thickness}m thick) ---")
         sw_walls, sw_models, remaining = detect_small_walls(
             remaining, ransac_threshold, dbscan_eps,
@@ -2215,7 +2238,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
 
     # ── SPATIAL CLUSTER RECOVERY ──
     if config.spatial_cluster_recovery_enabled:
-        print(f"\n    --- SPATIAL CLUSTER RECOVERY (DBSCAN → planarity check) ---")
+        _dprint(f"\n    --- SPATIAL CLUSTER RECOVERY (DBSCAN → planarity check) ---")
         sc_walls, sc_models, remaining = recover_wall_clusters(
             remaining, ransac_threshold, vertical_axis,
             height_min, height_range, config)
@@ -2228,7 +2251,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
                 ransac_threshold, spatial_proximity_radius)
 
     # ── WALL EXTRACTION FROM LARGE REST CLUSTERS ──
-    print(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
+    _dprint(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
     lrc_walls, lrc_models, remaining = extract_walls_from_rest_clusters(
         remaining, ransac_threshold, dbscan_eps,
         vertical_axis, height_min, height_range)
@@ -2241,7 +2264,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
             ransac_threshold, spatial_proximity_radius)
 
     # ── THICKNESS FILTER ──
-    print(f"\nTHICKNESS FILTER...")
+    _dprint(f"\nTHICKNESS FILTER...")
     all_walls, all_wall_plane_models, remaining = split_thick_walls(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, vertical_axis, height_min, height_range,
@@ -2250,7 +2273,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
         num_iterations=num_iterations)
 
     # ── FURNITURE EXTRACTION ──
-    print(f"\nEXTRACTING FURNITURE...")
+    _dprint(f"\nEXTRACTING FURNITURE...")
     all_walls, all_wall_plane_models, extracted_furniture = furniture_extraction(
         all_walls, all_wall_plane_models, dbscan_eps * 0.7,
         vertical_axis, height_min, height_range,
@@ -2265,7 +2288,7 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     # ── PARALLEL FURNITURE FILTER ──
     # Removes surfaces that are parallel to and close to a taller wall
     # (kitchen counters, cabinet fronts, shelves).
-    print(f"\nPARALLEL FURNITURE FILTER...")
+    _dprint(f"\nPARALLEL FURNITURE FILTER...")
     all_walls, all_wall_plane_models, parallel_furniture = filter_parallel_furniture(
         all_walls, all_wall_plane_models, vertical_axis,
         height_min, height_range)
@@ -2274,19 +2297,19 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
     # ── SURFACE ROUGHNESS FILTER ──
     # Remove non-planar surfaces BEFORE final recovery so they don't
     # absorb additional nearby points.
-    print(f"\nSURFACE ROUGHNESS FILTER (pre-recovery)...")
+    _dprint(f"\nSURFACE ROUGHNESS FILTER (pre-recovery)...")
     all_walls, all_wall_plane_models, rough_furniture = filter_non_planar_surfaces(
         all_walls, all_wall_plane_models, config)
     remaining = remaining + rough_furniture
 
     # ── FINAL RECOVERY ──
-    print(f"\nFINAL RECOVERING...")
+    _dprint(f"\nFINAL RECOVERING...")
     all_walls, remaining = recover_wall_points_iterative(
         all_walls, all_wall_plane_models, remaining,
         ransac_threshold, spatial_proximity_radius * 0.7,
         max_iterations=3)
 
-    print(f"\nTotal walls: {len(all_walls)}")
+    _dprint(f"\nTotal walls: {len(all_walls)}")
 
     final_walls = [(all_wall_plane_models[i], all_walls[i])
                    for i in range(len(all_walls))]
@@ -2323,10 +2346,10 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     n_total = len(points)
 
     prefix = f"[{storey_label}] " if storey_label else ""
-    print(f"\n{'=' * 65}")
-    print(f"  {prefix}RANSAC PIPELINE — {n_total:,} points")
-    print(f"  Output: {run_folder}")
-    print(f"{'=' * 65}")
+    _dprint(f"\n{'=' * 65}")
+    _dprint(f"  {prefix}RANSAC PIPELINE — {n_total:,} points")
+    _dprint(f"  Output: {run_folder}")
+    _dprint(f"{'=' * 65}")
 
 
     np.random.seed(RANDOM_SEED)
@@ -2335,10 +2358,10 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     spacing_dists, _ = spacing_tree.query(points[sample_indices], k=8)
     mean_spacing = np.mean(spacing_dists[:, 1:])
 
-    print(f"\n{prefix}LOCAL POINT SPACING: mean={mean_spacing:.5f}m")
+    _ui(f"Local point spacing: {mean_spacing:.4f} m")
 
     if len(normals) == 0 or len(normals) != n_total:
-        print(f"{prefix}WARNING: No normals — estimating...")
+        _dprint(f"{prefix}WARNING: No normals — estimating...")
         search_radius = max(mean_spacing * 3.0, 0.05)
         pcd.estimate_normals(
             search_param=o3d.geometry.KDTreeSearchParamHybrid(
@@ -2354,7 +2377,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     sample_idx = np.random.choice(n_total, SUBSAMPLE_SIZE, replace=False)
     test_threshold = mean_spacing * 2.0
 
-    print(f"{prefix}CHECKING NORMAL QUALITY...")
+    _ui("Checking normal quality")
     sample_pcd = pcd.select_by_index(sample_idx.tolist())
     test_remaining = sample_pcd
     alignment_rates = []
@@ -2387,7 +2410,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
 
     if alignment_rates:
         avg_pass = np.mean(alignment_rates)
-        print(f"  Quality: {len(alignment_rates)} planes, "
+        _dprint(f"  Quality: {len(alignment_rates)} planes, "
               f"avg pass rate = {avg_pass:.1%}")
 
         # Linear interpolation: smooth transition instead of cliff-edge steps
@@ -2405,7 +2428,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         else:
             storey_alignment = 0.0
         storey_alignment = round(storey_alignment, 2)
-        print(f"  → INLIER_NORMAL_ALIGNMENT = {storey_alignment}")
+        _dprint(f"  → INLIER_NORMAL_ALIGNMENT = {storey_alignment}")
 
     INLIER_NORMAL_ALIGNMENT = storey_alignment
 
@@ -2418,7 +2441,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         roughness_scale = 1.0 + 0.8 * (1.0 - avg_pass / 0.65)
         old_roughness = config.roughness_max
         config.roughness_max = round(old_roughness * roughness_scale, 4)
-        print(f"  → ROUGHNESS_MAX scaled {old_roughness} → {config.roughness_max} "
+        _dprint(f"  → ROUGHNESS_MAX scaled {old_roughness} → {config.roughness_max} "
               f"(×{roughness_scale:.2f}, noisy normals detected)")
 
     ranges = {
@@ -2467,10 +2490,10 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     wall_candidate_mask = horizontal_normal_mask
     other_mask = ~(floor_candidate_mask | ceiling_candidate_mask | wall_candidate_mask)
 
-    print(f"\n{prefix}Floor candidates:   {np.sum(floor_candidate_mask):,}")
-    print(f"{prefix}Ceiling candidates: {np.sum(ceiling_candidate_mask):,}")
-    print(f"{prefix}Wall candidates:    {np.sum(wall_candidate_mask):,}")
-    print(f"{prefix}Other:              {np.sum(other_mask):,}")
+    _dprint(f"\n{prefix}Floor candidates:   {np.sum(floor_candidate_mask):,}")
+    _dprint(f"{prefix}Ceiling candidates: {np.sum(ceiling_candidate_mask):,}")
+    _dprint(f"{prefix}Wall candidates:    {np.sum(wall_candidate_mask):,}")
+    _dprint(f"{prefix}Other:              {np.sum(other_mask):,}")
 
     pcd_floor_candidates = pcd.select_by_index(
         np.where(floor_candidate_mask)[0].tolist())
@@ -2481,22 +2504,22 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     pcd_other = pcd.select_by_index(
         np.where(other_mask)[0].tolist())
 
-    print(f"\n{prefix}EXTRACTING FLOOR PLANES...")
+    _ui("Extracting floor planes")
     floor_planes, floor_remaining, floor_rejected = extract_planes(
         pcd_floor_candidates, RANSAC_THRESHOLD, DBSCAN_EPS,
         max_planes=5, min_plane_size=MIN_FLOOR_CEILING_POINTS,
         name="Floor", vertical_axis=VERTICAL_AXIS,
         max_height_deviation=0.15, connectivity_radius=0.5)
-    print(f"{prefix}FOUND {len(floor_planes)} FLOOR PLANES, "
+    _dprint(f"{prefix}FOUND {len(floor_planes)} FLOOR PLANES, "
           f"REJECTED {len(floor_rejected)} elevated surfaces")
 
-    print(f"{prefix}EXTRACTING CEILING PLANES...")
+    _ui("Extracting ceiling planes")
     ceiling_planes, ceiling_remaining, ceiling_rejected = extract_planes(
         pcd_ceiling_candidates, RANSAC_THRESHOLD, DBSCAN_EPS,
         max_planes=8, min_plane_size=MIN_FLOOR_CEILING_POINTS,
         name="Ceiling", vertical_axis=VERTICAL_AXIS,
         max_height_deviation=0.15, connectivity_radius=0.5)
-    print(f"{prefix}FOUND {len(ceiling_planes)} CEILING PLANES, "
+    _dprint(f"{prefix}FOUND {len(ceiling_planes)} CEILING PLANES, "
           f"REJECTED {len(ceiling_rejected)} non-ceiling surfaces")
 
     if floor_planes and ceiling_planes:
@@ -2505,25 +2528,25 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         WALL_HEIGHT_MIN = np.median(floor_ref_pts[:, VERTICAL_AXIS])
         WALL_CEILING_MAX = np.median(ceil_ref_pts[:, VERTICAL_AXIS])
         WALL_HEIGHT_RANGE = abs(WALL_CEILING_MAX - WALL_HEIGHT_MIN)
-        print(f"{prefix}ACTUAL ROOM BOUNDS: floor={WALL_HEIGHT_MIN:.3f}, "
+        _dprint(f"{prefix}ACTUAL ROOM BOUNDS: floor={WALL_HEIGHT_MIN:.3f}, "
               f"ceiling={WALL_CEILING_MAX:.3f}, height={WALL_HEIGHT_RANGE:.3f}m")
     elif floor_planes:
         floor_ref_pts = np.asarray(floor_planes[0][1].points)
         WALL_HEIGHT_MIN = np.median(floor_ref_pts[:, VERTICAL_AXIS])
         WALL_HEIGHT_RANGE = HEIGHT_RANGE
-        print(f"{prefix}Using actual floor ({WALL_HEIGHT_MIN:.3f}), percentile ceiling")
+        _dprint(f"{prefix}Using actual floor ({WALL_HEIGHT_MIN:.3f}), percentile ceiling")
     elif ceiling_planes:
         ceil_ref_pts = np.asarray(ceiling_planes[0][1].points)
         WALL_CEILING_MAX = np.median(ceil_ref_pts[:, VERTICAL_AXIS])
         WALL_HEIGHT_MIN = WALL_CEILING_MAX - HEIGHT_RANGE
         WALL_HEIGHT_RANGE = HEIGHT_RANGE
-        print(f"{prefix}Using actual ceiling ({WALL_CEILING_MAX:.3f}), percentile floor")
+        _dprint(f"{prefix}Using actual ceiling ({WALL_CEILING_MAX:.3f}), percentile floor")
     else:
         WALL_HEIGHT_MIN = HEIGHT_MIN
         WALL_HEIGHT_RANGE = HEIGHT_RANGE
-        print(f"{prefix}No floor/ceiling detected, using percentile bounds")
+        _dprint(f"{prefix}No floor/ceiling detected, using percentile bounds")
 
-    print(f"{prefix}EXTRACTING WALL PLANES...")
+    _dprint(f"{prefix}EXTRACTING WALL PLANES...")
     wall_planes, wall_remaining = extract_walls(
         pcd_wall_candidates, RANSAC_THRESHOLD, DBSCAN_EPS * 1.5,
         vertical_axis=VERTICAL_AXIS,
@@ -2536,7 +2559,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         min_plane_size=MIN_WALL_POINTS,
         spatial_proximity_radius=0.18,
         config=config)
-    print(f"\n{prefix}Found {len(wall_planes)} wall plane(s) total")
+    _dprint(f"\n{prefix}Found {len(wall_planes)} wall plane(s) total")
 
     all_floors = merge_plane_clouds(floor_planes)
     all_ceilings = merge_plane_clouds(ceiling_planes)
@@ -2553,7 +2576,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         post_pool = wall_remaining + pcd_other
         n_post_pool = len(np.asarray(post_pool.points))
         if n_post_pool > 0:
-            print(f"\n{prefix}--- POST-PIPELINE SPATIAL CLUSTER RECOVERY "
+            _dprint(f"\n{prefix}--- POST-PIPELINE SPATIAL CLUSTER RECOVERY "
                   f"({n_post_pool:,} pts: wall_remaining + other) ---")
             post_walls, post_models, post_remaining = recover_wall_clusters(
                 post_pool, RANSAC_THRESHOLD, VERTICAL_AXIS,
@@ -2572,7 +2595,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     post_furniture = o3d.geometry.PointCloud()
 
     # A: Re-run parallel furniture filter
-    print(f"\n{prefix}POST-RECOVERY PARALLEL FURNITURE FILTER...")
+    _dprint(f"\n{prefix}POST-RECOVERY PARALLEL FURNITURE FILTER...")
     all_clouds, all_models_list, par_furn = filter_parallel_furniture(
         all_clouds, all_models_list, VERTICAL_AXIS,
         WALL_HEIGHT_MIN, WALL_HEIGHT_RANGE)
@@ -2582,14 +2605,14 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     rest_pool = (floor_remaining + ceiling_remaining + wall_remaining +
                  pcd_other + post_furniture +
                  rejected_floor_cloud + rejected_ceiling_cloud)
-    print(f"\n{prefix}HORIZONTAL CAP FURNITURE FILTER...")
+    _dprint(f"\n{prefix}HORIZONTAL CAP FURNITURE FILTER...")
     all_clouds, all_models_list, cap_furn = filter_furniture_by_horizontal_cap(
         all_clouds, all_models_list, rest_pool,
         VERTICAL_AXIS, WALL_HEIGHT_MIN, WALL_HEIGHT_RANGE)
     post_furniture += cap_furn
 
     # C: Ceiling fixture filter — chandeliers, light rails, ducts
-    print(f"\n{prefix}CEILING FIXTURE FILTER...")
+    _dprint(f"\n{prefix}CEILING FIXTURE FILTER...")
     all_clouds, all_models_list, fix_furn = filter_ceiling_fixtures(
         all_clouds, all_models_list, VERTICAL_AXIS,
         WALL_HEIGHT_MIN, WALL_HEIGHT_RANGE)
@@ -2597,7 +2620,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
 
     # D: Surface roughness filter — removes non-planar surfaces (people,
     # chandeliers, irregular furniture that RANSAC forced a plane through)
-    print(f"\n{prefix}SURFACE ROUGHNESS FILTER...")
+    _dprint(f"\n{prefix}SURFACE ROUGHNESS FILTER...")
     all_clouds, all_models_list, rough_furn = filter_non_planar_surfaces(
         all_clouds, all_models_list, config)
     post_furniture += rough_furn
@@ -2621,18 +2644,18 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     n_wall = len(np.asarray(all_walls.points))
     n_rest = len(np.asarray(rest.points))
 
-    print(f"\n{prefix}======= RESULTS =======")
-    print(f"  FLOOR:   {n_floor:>10,} pts ({100 * n_floor / n_total:>5.1f}%)")
-    print(f"  CEILING: {n_ceiling:>10,} pts ({100 * n_ceiling / n_total:>5.1f}%)")
-    print(f"  WALL:    {n_wall:>10,} pts ({100 * n_wall / n_total:>5.1f}%)")
-    print(f"  REST:    {n_rest:>10,} pts ({100 * n_rest / n_total:>5.1f}%)")
-    print(f"  {'─' * 45}")
-    print(f"  TOTAL:   {n_floor + n_ceiling + n_wall + n_rest:>10,} pts")
+    _dprint(f"\n{prefix}======= RESULTS =======")
+    _dprint(f"  FLOOR:   {n_floor:>10,} pts ({100 * n_floor / n_total:>5.1f}%)")
+    _dprint(f"  CEILING: {n_ceiling:>10,} pts ({100 * n_ceiling / n_total:>5.1f}%)")
+    _dprint(f"  WALL:    {n_wall:>10,} pts ({100 * n_wall / n_total:>5.1f}%)")
+    _dprint(f"  REST:    {n_rest:>10,} pts ({100 * n_rest / n_total:>5.1f}%)")
+    _dprint(f"  {'─' * 45}")
+    _dprint(f"  TOTAL:   {n_floor + n_ceiling + n_wall + n_rest:>10,} pts")
 
     wall_candidate_total = np.sum(wall_candidate_mask)
     if wall_candidate_total > 0:
         wall_capture_rate = 100 * n_wall / wall_candidate_total
-        print(f"\n  Wall capture rate: {n_wall:,} / {wall_candidate_total:,} "
+        _dprint(f"\n  Wall capture rate: {n_wall:,} / {wall_candidate_total:,} "
               f"= {wall_capture_rate:.1f}%")
         
     o3d.io.write_point_cloud(
@@ -2663,12 +2686,12 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
             plane_data, allow_pickle=True)
 
     elapsed = time.time() - start_time
-    print(f"\n{prefix}Files saved to: {run_folder}")
-    print(f"  Green  = Floor")
-    print(f"  Yellow = Ceiling")
-    print(f"  Blue   = Walls")
-    print(f"  Gray   = REST (furniture)")
-    print(f"{prefix}Processing time: {elapsed:.1f}s")
+    _dprint(f"\n{prefix}Files saved to: {run_folder}")
+    _dprint(f"  Green  = Floor")
+    _dprint(f"  Yellow = Ceiling")
+    _dprint(f"  Blue   = Walls")
+    _dprint(f"  Gray   = REST (furniture)")
+    _dprint(f"{prefix}Processing time: {elapsed:.1f}s")
 
     return {
         'run_folder': run_folder,

@@ -8,3 +8,4 @@ shapely
 laspy[lazrs]
 pytest
 questionary
+rich

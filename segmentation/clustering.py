@@ -9,6 +9,29 @@ import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "preprocessing"))
 from file_loader import load_point_cloud
 
+# ── Claude-Code-style reporter plumbing ───────────────────────────────────────
+# ``_ui(msg)`` emits a sub-bullet under the active reporter stage.
+# ``_ui_progress(key, label, current, total)`` emits an in-place-updating
+# progress bullet (subsequent calls with the same ``key`` replace the
+# previous one instead of appending). ``_dprint`` is a silent-by-default
+# diagnostic print — enable with ``PIPELINE_DEBUG=1``.
+_DEBUG = os.environ.get("PIPELINE_DEBUG", "").lower() in ("1", "true", "yes", "on")
+
+def _dprint(*args, **kwargs):
+    if _DEBUG:
+        print(*args, **kwargs)
+
+_UI_MARKER = "\x1eUI\x1e"
+_UI_PROGRESS = "\x1eUIP\x1e"
+
+def _ui(msg: str) -> None:
+    print(f"{_UI_MARKER}{msg}", flush=True)
+
+def _ui_progress(key: str, label: str, current: int, total: int) -> None:
+    # Field separator must match the reporter's parser.
+    print(f"{_UI_PROGRESS}{key}\x1f{label}\x1f{current}\x1f{total}", flush=True)
+
+
 # ── Module-level constants ────────────────────────────────────────────────────
 MIN_CLUSTER_POINTS = 200
 
@@ -271,7 +294,7 @@ def fill_plane_gaps(points, normal, grid_res, closing_iters=3,
     rows = int(np.ceil((v_max - v_min) / grid_res)) + 1
 
     if rows * cols > max_grid_cells:
-        print(f"    WARNING: Grid too large ({rows}x{cols}), skipping this surface")
+        _dprint(f"    WARNING: Grid too large ({rows}x{cols}), skipping this surface")
         return np.empty((0, 3))
 
     occupancy = np.zeros((rows, cols), dtype=bool)
@@ -343,7 +366,7 @@ def extend_floor_with_ceiling_mask(floor_pts, ceiling_pts, floor_plane_model,
     rows = int(np.ceil((v_max - v_min) / grid_res)) + 1
 
     if rows * cols > max_grid_cells:
-        print(f"    WARNING: Ceiling-mask grid too large ({rows}x{cols}), skipping")
+        _dprint(f"    WARNING: Ceiling-mask grid too large ({rows}x{cols}), skipping")
         return np.empty((0, 3))
 
     floor_occ = np.zeros((rows, cols), dtype=bool)
@@ -452,7 +475,7 @@ def extend_floor_with_wall_boundary(floor_pts, wall_pts, floor_normal, floor_ori
     rows = int(np.ceil((v_max - v_min) / grid_res)) + 1
 
     if rows * cols > max_grid_cells:
-        print(f"    WARNING: Extension grid too large ({rows}x{cols}), skipping")
+        _dprint(f"    WARNING: Extension grid too large ({rows}x{cols}), skipping")
         return np.empty((0, 3))
 
     combined_occ = np.zeros((rows, cols), dtype=bool)
@@ -530,19 +553,19 @@ def run_clustering(run_folder, base_name, visualize=True):
         ceiling_pcd = load_point_cloud(ceiling_path)
     else:
         ceiling_pcd = o3d.geometry.PointCloud()
-        print(f"  WARNING: ceiling.ply not found — using empty ceiling")
+        _dprint(f"  WARNING: ceiling.ply not found — using empty ceiling")
 
     walls_path = os.path.join(run_folder, f"{base_name}_walls.ply")
     if os.path.isfile(walls_path):
         walls_pcd = load_point_cloud(walls_path)
     else:
         walls_pcd = o3d.geometry.PointCloud()
-        print(f"  WARNING: walls.ply not found — using empty walls")
+        _dprint(f"  WARNING: walls.ply not found — using empty walls")
 
-    print(f"  REST points:    {len(rest.points):,}")
-    print(f"  Floor points:   {len(floor_pcd.points):,}")
-    print(f"  Ceiling points: {len(ceiling_pcd.points):,}")
-    print(f"  Walls points:   {len(walls_pcd.points):,}")
+    _dprint(f"  REST points:    {len(rest.points):,}")
+    _dprint(f"  Floor points:   {len(floor_pcd.points):,}")
+    _dprint(f"  Ceiling points: {len(ceiling_pcd.points):,}")
+    _dprint(f"  Walls points:   {len(walls_pcd.points):,}")
 
     plane_data = np.load(
         os.path.join(run_folder, f"{base_name}_plane_models.npy"),
@@ -581,7 +604,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     HEIGHT_MIN = np.percentile(all_heights, 2)
     HEIGHT_MAX = np.percentile(all_heights, 98)
 
-    print("RECLAIMING WALL-ATTACHED FURNITURE...")
+    _dprint("RECLAIMING WALL-ATTACHED FURNITURE...")
 
     horiz_axes_wall = [i for i in range(3) if i != VERTICAL_AXIS]
 
@@ -649,14 +672,14 @@ def run_clustering(run_folder, base_name, visualize=True):
                 if is_door_panel:
                     door_removed_indices.extend(cluster_indices.tolist())
                     n_doors_removed += 1
-                    print(f"  [DOOR] Wall cluster {label}: {len(cluster_pts)} pts, "
+                    _dprint(f"  [DOOR] Wall cluster {label}: {len(cluster_pts)} pts, "
                           f"h={cluster_h_span:.2f}m, "
                           f"footprint={footprint:.3f}m² ({hs0:.2f}×{hs1:.2f}m) "
                           f"→ removed as door panel")
                 elif is_ceiling_infra:
                     ceiling_infra_indices.extend(cluster_indices.tolist())
                     n_ceiling_infra += 1
-                    print(f"  [DUCT] Wall cluster {label}: {len(cluster_pts)} pts, "
+                    _dprint(f"  [DUCT] Wall cluster {label}: {len(cluster_pts)} pts, "
                           f"h={cluster_h_span:.2f}m, bottom={cluster_h_min:.2f}, "
                           f"footprint={footprint:.3f}m² ({hs0:.2f}×{hs1:.2f}m) "
                           f"→ removed as ceiling infrastructure")
@@ -677,14 +700,14 @@ def run_clustering(run_folder, base_name, visualize=True):
             doors_pcd = walls_pcd.select_by_index(door_removed_indices)
             doors_path = os.path.join(run_folder, f"{base_name}_doors_removed.ply")
             o3d.io.write_point_cloud(doors_path, doors_pcd)
-            print(f"  Removed {n_doors_removed} door panel(s) "
+            _dprint(f"  Removed {n_doors_removed} door panel(s) "
                   f"({len(door_removed_indices):,} pts) → saved to {doors_path}")
 
         if n_ceiling_infra > 0:
             infra_pcd = walls_pcd.select_by_index(ceiling_infra_indices)
             infra_path = os.path.join(run_folder, f"{base_name}_ceiling_infra_removed.ply")
             o3d.io.write_point_cloud(infra_path, infra_pcd)
-            print(f"  Removed {n_ceiling_infra} ceiling infrastructure cluster(s) "
+            _dprint(f"  Removed {n_ceiling_infra} ceiling infrastructure cluster(s) "
                   f"({len(ceiling_infra_indices):,} pts) → saved to {infra_path}")
 
         has_any_removal = (
@@ -701,13 +724,13 @@ def run_clustering(run_folder, base_name, visualize=True):
             n_doors_removed = 0
             n_ceiling_infra = 0
         else:
-            print(f"  No furniture reclaimed from walls")
+            _dprint(f"  No furniture reclaimed from walls")
     else:
-        print("  Skipping — insufficient wall points")
+        _dprint("  Skipping — insufficient wall points")
 
     rest_points = np.asarray(rest.points)
 
-    print("============ PERFORMING DBSCAN CLUSTERING ==========")
+    _dprint("============ PERFORMING DBSCAN CLUSTERING ==========")
 
     labels = np.array(rest.cluster_dbscan(eps=CLUSTERING_EPS, min_points=CLUSTERING_MIN_POINTS))
 
@@ -724,17 +747,22 @@ def run_clustering(run_folder, base_name, visualize=True):
     labels = np.array([label_map[l] for l in labels])
     max_label = labels.max()
 
-    print(f"  Valid clusters remaining: {max_label + 1}")
-    print(f"  Total noise points:      {np.sum(labels < 0):,}")
+    _dprint(f"  Valid clusters remaining: {max_label + 1}")
+    _dprint(f"  Total noise points:      {np.sum(labels < 0):,}")
 
-    print("SPLITTING OVERSIZED CLUSTERS...")
-
+    # Progress bar itself carries the "Splitting oversized clusters" label.
     refinement_eps = CLUSTERING_EPS * REFINEMENT_EPS_FACTOR
     rest_points = np.asarray(rest.points)
     next_label = max_label + 1
     n_splits = 0
+    _split_total = max_label + 1
 
     for cluster_id in range(max_label + 1):
+        # Refresh progress roughly 50 times to avoid spamming the reporter.
+        if _split_total <= 50 or cluster_id % max(1, _split_total // 50) == 0:
+            _ui_progress("split_oversize", "Splitting oversized clusters",
+                         cluster_id, _split_total)
+
         cluster_mask = labels == cluster_id
         cluster_size = np.sum(cluster_mask)
 
@@ -770,16 +798,16 @@ def run_clustering(run_folder, base_name, visualize=True):
         ]
 
         if len(valid_sub) <= 1:
-            print(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
+            _dprint(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
                   f"-> only {len(valid_sub)} valid sub-cluster, keeping as-is")
             continue
 
         if len(valid_sub) > MAX_SUB_CLUSTERS:
-            print(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
+            _dprint(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
                   f"-> {len(valid_sub)} sub-clusters (fragmented), keeping as-is")
             continue
 
-        print(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
+        _dprint(f"  Cluster {cluster_id}: ({', '.join(reason)}) "
               f"-> split into {len(valid_sub)} sub-clusters")
 
         for sub_label in np.unique(sub_labels):
@@ -795,29 +823,33 @@ def run_clustering(run_folder, base_name, visualize=True):
 
         n_splits += 1
 
+    # Final tick → progress bar reaches 100% before being replaced.
+    _ui_progress("split_oversize", "Splitting oversized clusters",
+                 _split_total, _split_total)
+
     unique_valid = sorted([l for l in np.unique(labels) if l >= 0])
     label_map = {old: new for new, old in enumerate(unique_valid)}
     label_map[-1] = -1
     labels = np.array([label_map[l] for l in labels])
     max_label = labels.max()
 
-    print(f"  Final cluster count: {max_label + 1}")
-    print(f"  Final noise points: {np.sum(labels < 0):,}")
+    _dprint(f"  Final cluster count: {max_label + 1}")
+    _dprint(f"  Final noise points: {np.sum(labels < 0):,}")
 
     colors = plt.get_cmap("tab20")(labels / (max_label if max_label > 0 else 1))
     colors[labels < 0] = 0
     rest.colors = o3d.utility.Vector3dVector(colors[:, :3])
 
-    print("\n--- Segment Isolation & Attribute Extraction ---")
+    _dprint("\n--- Segment Isolation & Attribute Extraction ---")
 
     floor_points = np.asarray(floor_pcd.points)
     if len(floor_points) > 0:
         pcd_tree = o3d.geometry.KDTreeFlann(floor_pcd)
         has_floor_reference = True
-        print(f"  Floor reference: {len(floor_points):,} points")
+        _dprint(f"  Floor reference: {len(floor_points):,} points")
     else:
         has_floor_reference = False
-        print("  WARNING: No floor points for ground reference")
+        _dprint("  WARNING: No floor points for ground reference")
 
     segments = {}
 
@@ -835,7 +867,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     # CLUSTER CLASSIFICATION — PCA + GEOMETRIC SHAPE ANALYSIS
     # ============================================================
 
-    print("\n==== CLUSTER CLASSIFICATION (PCA + Geometry) ====")
+    _ui("Cluster classification (PCA + Geometry)")
 
     wall_pts_for_tree = np.asarray(walls_pcd.points)
     wall_kd_tree = None
@@ -871,15 +903,15 @@ def run_clustering(run_folder, base_name, visualize=True):
         else:
             n_keep_structural += 1
 
-        print(f"  Cluster {sel:3d}: {label:<16s} | {reason}")
+        _dprint(f"  Cluster {sel:3d}: {label:<16s} | {reason}")
 
-    print(f"\n  Classification summary:")
-    print(f"    Furniture (will remove):     {n_furniture}")
-    print(f"    Door/Wall (merge to walls):  {n_door_wall}")
-    print(f"    Noise (discard):             {n_noise_classified}")
-    print(f"    Keep structural (preserve):  {n_keep_structural}")
+    _dprint(f"\n  Classification summary:")
+    _dprint(f"    Furniture (will remove):     {n_furniture}")
+    _dprint(f"    Door/Wall (merge to walls):  {n_door_wall}")
+    _dprint(f"    Noise (discard):             {n_noise_classified}")
+    _dprint(f"    Keep structural (preserve):  {n_keep_structural}")
 
-    print("\n==== APPLYING CLASSIFICATION ====")
+    _ui("Applying classification")
 
     furniture_segments = {}
     reclaim_to_walls = o3d.geometry.PointCloud()
@@ -901,17 +933,17 @@ def run_clustering(run_folder, base_name, visualize=True):
     n_reclaimed_to_walls = len(np.asarray(reclaim_to_walls.points))
     if n_reclaimed_to_walls > 0:
         walls_pcd = walls_pcd + reclaim_to_walls
-        print(f"  Merged {n_reclaimed_to_walls:,} points back to walls "
+        _dprint(f"  Merged {n_reclaimed_to_walls:,} points back to walls "
               f"({n_door_wall} clusters)")
 
     n_reclaimed_structural = len(np.asarray(reclaim_to_structural.points))
     if n_reclaimed_structural > 0:
         walls_pcd = walls_pcd + reclaim_to_structural
-        print(f"  Kept {n_reclaimed_structural:,} points as structural "
+        _dprint(f"  Kept {n_reclaimed_structural:,} points as structural "
               f"({n_keep_structural} unclassified clusters)")
 
     n_classified_noise = len(np.asarray(classified_noise.points))
-    print(f"  Discarded {n_classified_noise:,} noise points "
+    _dprint(f"  Discarded {n_classified_noise:,} noise points "
           f"({n_noise_classified} clusters)")
 
     rest_furniture_only = o3d.geometry.PointCloud()
@@ -919,18 +951,18 @@ def run_clustering(run_folder, base_name, visualize=True):
         rest_furniture_only = rest_furniture_only + segment
 
     n_furniture_points = len(np.asarray(rest_furniture_only.points))
-    print(f"  Furniture to remove: {n_furniture_points:,} points "
+    _dprint(f"  Furniture to remove: {n_furniture_points:,} points "
           f"({n_furniture} clusters)")
 
     classification_report_path = os.path.join(run_folder, f"{base_name}_classification.npy")
     np.save(classification_report_path, classification_results, allow_pickle=True)
-    print(f"  Saved: {classification_report_path}")
+    _dprint(f"  Saved: {classification_report_path}")
 
     noise_mask = labels < 0
     n_noise = np.sum(noise_mask)
-    print(f"\n==== HANDLING NOISE ====")
-    print(f"  DBSCAN noise points (label -1): {n_noise:,}")
-    print(f"  Classification noise points:    {n_classified_noise:,}")
+    _ui("Handling noise")
+    _dprint(f"  DBSCAN noise points (label -1): {n_noise:,}")
+    _dprint(f"  Classification noise points:    {n_classified_noise:,}")
 
     if n_noise > 0:
         noise_cloud = rest.select_by_index(np.where(noise_mask)[0])
@@ -942,7 +974,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     else:
         noise_cloud = o3d.geometry.PointCloud()
 
-    print("\n--- RESULTS ---")
+    _ui("Result")
 
     clustered_rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
     o3d.io.write_point_cloud(clustered_rest_path, rest)
@@ -965,7 +997,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     # PHASE 1: FURNITURE REMOVAL — CLASSIFICATION-AWARE
     # ============================================================
 
-    print("\n==== PHASE 1: FURNITURE REMOVAL (Classification-Aware) ====")
+    _dprint("\n==== PHASE 1: FURNITURE REMOVAL (Classification-Aware) ====")
 
     structural_clean = floor_pcd + ceiling_pcd + walls_pcd
 
@@ -974,36 +1006,36 @@ def run_clustering(run_folder, base_name, visualize=True):
     n_walls = len(np.asarray(walls_pcd.points))
     n_structural_total = len(np.asarray(structural_clean.points))
 
-    print(f"  Floor points kept:      {n_floor:,}")
-    print(f"  Ceiling points kept:    {n_ceiling:,}")
-    print(f"  Walls points kept:      {n_walls:,} (includes {n_reclaimed_to_walls:,} reclaimed door/wall pts)")
-    print(f"  ─────────────────────────────────")
-    print(f"  Structural total:       {n_structural_total:,}")
-    print(f"  Furniture removed:      {n_furniture_points:,} ({n_furniture} clusters)")
-    print(f"  Noise discarded:        {n_classified_noise + n_noise:,}")
-    print(f"  Kept as structural:     {n_reclaimed_structural:,} ({n_keep_structural} unclassified clusters)")
+    _dprint(f"  Floor points kept:      {n_floor:,}")
+    _dprint(f"  Ceiling points kept:    {n_ceiling:,}")
+    _dprint(f"  Walls points kept:      {n_walls:,} (includes {n_reclaimed_to_walls:,} reclaimed door/wall pts)")
+    _dprint(f"  ─────────────────────────────────")
+    _dprint(f"  Structural total:       {n_structural_total:,}")
+    _dprint(f"  Furniture removed:      {n_furniture_points:,} ({n_furniture} clusters)")
+    _dprint(f"  Noise discarded:        {n_classified_noise + n_noise:,}")
+    _dprint(f"  Kept as structural:     {n_reclaimed_structural:,} ({n_keep_structural} unclassified clusters)")
 
     structural_clean_path = os.path.join(run_folder, f"{base_name}_structural_clean.ply")
     o3d.io.write_point_cloud(structural_clean_path, structural_clean)
-    print(f"\n  Saved: {structural_clean_path}")
+    _dprint(f"\n  Saved: {structural_clean_path}")
 
     furniture_cloud = rest_furniture_only
     furniture_path = os.path.join(run_folder, f"{base_name}_furniture_removed.ply")
     o3d.io.write_point_cloud(furniture_path, furniture_cloud)
-    print(f"  Saved: {furniture_path}")
+    _dprint(f"  Saved: {furniture_path}")
 
     if n_reclaimed_to_walls > 0:
         reclaimed_path = os.path.join(run_folder, f"{base_name}_reclaimed_doors_walls.ply")
         o3d.io.write_point_cloud(reclaimed_path, reclaim_to_walls)
-        print(f"  Saved: {reclaimed_path}")
+        _dprint(f"  Saved: {reclaimed_path}")
 
-    print(f"\n  DONE — only classified furniture removed. Doors/walls preserved.")
+    _dprint(f"\n  DONE — only classified furniture removed. Doors/walls preserved.")
 
     # ============================================================
     # PHASE 2: GAP FILLING — PLANE-BASED GRID INFILL
     # ============================================================
 
-    print("\n==== PHASE 2: GAP FILLING ====")
+    _dprint("\n==== PHASE 2: GAP FILLING ====")
 
     struct_pts_sample = np.asarray(structural_clean.points)
     sample_n = min(5000, len(struct_pts_sample))
@@ -1011,7 +1043,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     tree_density = KDTree(struct_pts_sample[sample_idx])
     nn_dists, _ = tree_density.query(struct_pts_sample[sample_idx], k=2)
     GRID_RES = np.median(nn_dists[:, 1])
-    print(f"  Point density → grid resolution: {GRID_RES:.4f} m")
+    _dprint(f"  Point density → grid resolution: {GRID_RES:.4f} m")
 
     all_fill_points = []
     all_fill_colors = []
@@ -1027,7 +1059,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         if len(floor_fill) > 0:
             all_fill_points.append(floor_fill)
             all_fill_colors.append(np.tile(FLOOR_COLOR, (len(floor_fill), 1)))
-        print(f"  Floor:   {len(floor_fill):,} fill points generated")
+        _dprint(f"  Floor:   {len(floor_fill):,} fill points generated")
 
         wall_pts_arr = np.asarray(walls_pcd.points)
         floor_extension = extend_floor_with_wall_boundary(
@@ -1037,7 +1069,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         if len(floor_extension) > 0:
             all_fill_points.append(floor_extension)
             all_fill_colors.append(np.tile(FLOOR_COLOR, (len(floor_extension), 1)))
-        print(f"  Floor:   {len(floor_extension):,} wall-boundary extension points generated")
+        _dprint(f"  Floor:   {len(floor_extension):,} wall-boundary extension points generated")
 
         ceiling_pts_for_mask = np.asarray(ceiling_pcd.points)
         floor_plane_full = np.array(plane_model_f)
@@ -1048,9 +1080,9 @@ def run_clustering(run_folder, base_name, visualize=True):
         if len(floor_ceiling_fill) > 0:
             all_fill_points.append(floor_ceiling_fill)
             all_fill_colors.append(np.tile(FLOOR_COLOR, (len(floor_ceiling_fill), 1)))
-        print(f"  Floor:   {len(floor_ceiling_fill):,} ceiling-mask fill points generated")
+        _dprint(f"  Floor:   {len(floor_ceiling_fill):,} ceiling-mask fill points generated")
     else:
-        print("  Floor:   skipped (insufficient points)")
+        _dprint("  Floor:   skipped (insufficient points)")
 
     # --- Fill CEILING gaps ---
     ceiling_pts = np.asarray(ceiling_pcd.points)
@@ -1063,9 +1095,9 @@ def run_clustering(run_folder, base_name, visualize=True):
         if len(ceiling_fill) > 0:
             all_fill_points.append(ceiling_fill)
             all_fill_colors.append(np.tile(CEILING_COLOR, (len(ceiling_fill), 1)))
-        print(f"  Ceiling: {len(ceiling_fill):,} fill points generated")
+        _dprint(f"  Ceiling: {len(ceiling_fill):,} fill points generated")
     else:
-        print("  Ceiling: skipped (insufficient points)")
+        _dprint("  Ceiling: skipped (insufficient points)")
 
     # --- Fill WALL gaps ---
     wall_pts_all = np.asarray(walls_pcd.points)
@@ -1077,7 +1109,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         min_wall_pts = max(200, int(len(wall_pts_all) * 0.02))
         max_wall_planes = 20
 
-        print(f"  Walls:   extracting individual planes (min {min_wall_pts} pts each)...")
+        _dprint(f"  Walls:   extracting individual planes (min {min_wall_pts} pts each)...")
 
         while len(np.asarray(remaining_wall.points)) > min_wall_pts and wall_idx < max_wall_planes:
             try:
@@ -1118,14 +1150,14 @@ def run_clustering(run_folder, base_name, visualize=True):
                 all_fill_points.append(wall_fill)
                 all_fill_colors.append(np.tile(WALL_COLOR, (len(wall_fill), 1)))
                 n_wall_fill_total += len(wall_fill)
-                print(f"           Wall {wall_idx}: {len(wall_fill):,} fill points "
+                _dprint(f"           Wall {wall_idx}: {len(wall_fill):,} fill points "
                       f"(from {len(wall_seg_pts):,} existing)")
 
             wall_idx += 1
 
-        print(f"  Walls:   {n_wall_fill_total:,} total fill points across {wall_idx} planes")
+        _dprint(f"  Walls:   {n_wall_fill_total:,} total fill points across {wall_idx} planes")
     else:
-        print("  Walls:   skipped (insufficient points)")
+        _dprint("  Walls:   skipped (insufficient points)")
 
     # --- Combine, homogenize density, and save ---
     n_filled_total = 0
@@ -1160,17 +1192,17 @@ def run_clustering(run_folder, base_name, visualize=True):
         filled_path = os.path.join(run_folder, f"{base_name}_structural_filled.ply")
         o3d.io.write_point_cloud(filled_path, structural_filled)
 
-        print(f"\n  ─────────────────────────────────")
-        print(f"  Original structural:  {n_structural_total:,} points")
-        print(f"  Gap fill generated:   {n_fill_raw:,} points (oversampled + jittered)")
-        print(f"  Merged total:         {n_before_voxel:,} points")
-        print(f"  After voxel homog.:   {n_after_voxel:,} points (voxel={VOXEL_SIZE:.4f}m)")
-        print(f"\n  Saved: {filled_path}")
-        print(f"  Saved: {fill_only_path}")
-        print(f"\n  DONE — gaps filled with plane-projected grid points.")
+        _dprint(f"\n  ─────────────────────────────────")
+        _dprint(f"  Original structural:  {n_structural_total:,} points")
+        _dprint(f"  Gap fill generated:   {n_fill_raw:,} points (oversampled + jittered)")
+        _dprint(f"  Merged total:         {n_before_voxel:,} points")
+        _dprint(f"  After voxel homog.:   {n_after_voxel:,} points (voxel={VOXEL_SIZE:.4f}m)")
+        _dprint(f"\n  Saved: {filled_path}")
+        _dprint(f"  Saved: {fill_only_path}")
+        _dprint(f"\n  DONE — gaps filled with plane-projected grid points.")
     else:
         structural_filled = structural_clean
-        print("\n  No gaps detected — structural cloud unchanged.")
+        _dprint("\n  No gaps detected — structural cloud unchanged.")
 
     # ============================================================
     # VISUALIZATION (only when called standalone / visualize=True)
@@ -1218,6 +1250,55 @@ def run_clustering(run_folder, base_name, visualize=True):
         'n_furniture':  n_furniture_points,
         'n_fill':       n_filled_total,
     }
+
+
+def visualize_clustering_result(run_folder: str, base_name: str) -> None:
+    """Open the three Open3D inspection windows for a completed clustering run.
+
+    Reads the PLY files ``run_clustering`` writes and shows the same three
+    windows the old in-line ``visualize=True`` path showed. Factored out so
+    the orchestrator can open the windows *after* its live reporter stage
+    has finished — a blocking Open3D window inside the stage would pause
+    the spinner indefinitely while the user inspects.
+    """
+    def _load(name: str) -> o3d.geometry.PointCloud:
+        path = os.path.join(run_folder, f"{base_name}_{name}.ply")
+        if os.path.isfile(path):
+            return o3d.io.read_point_cloud(path)
+        return o3d.geometry.PointCloud()
+
+    floor_pcd = _load("floor")
+    ceiling_pcd = _load("ceiling")
+    walls_pcd = _load("walls_cleaned")
+    furniture_vis = _load("furniture_removed")
+    reclaim_vis = _load("reclaimed_doors_walls")
+    structural_filled = _load("structural_filled")
+
+    floor_pcd.paint_uniform_color([0.2, 0.8, 0.2])
+    ceiling_pcd.paint_uniform_color([0.8, 0.8, 0.2])
+    walls_pcd.paint_uniform_color([0.2, 0.4, 0.8])
+    if len(np.asarray(furniture_vis.points)) > 0:
+        furniture_vis.paint_uniform_color([0.8, 0.2, 0.2])
+    if len(np.asarray(reclaim_vis.points)) > 0:
+        reclaim_vis.paint_uniform_color([1.0, 0.5, 0.0])
+
+    vis_list = [floor_pcd, ceiling_pcd, walls_pcd, furniture_vis]
+    if len(np.asarray(reclaim_vis.points)) > 0:
+        vis_list.append(reclaim_vis)
+
+    o3d.visualization.draw_geometries(
+        vis_list,
+        window_name="Classification: Green=floor, Yellow=ceiling, Blue=walls(+doors), Red=furniture, Orange=reclaimed",
+    )
+    o3d.visualization.draw_geometries(
+        [floor_pcd, ceiling_pcd, walls_pcd],
+        window_name="Phase 1: Structural Only — Classified Furniture Removed",
+    )
+    if len(np.asarray(structural_filled.points)) > 0:
+        o3d.visualization.draw_geometries(
+            [structural_filled],
+            window_name="Phase 2: Structural — Gaps Filled",
+        )
 
 
 # ── Standalone entry point ────────────────────────────────────────────────────

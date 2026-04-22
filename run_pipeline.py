@@ -44,9 +44,10 @@ from preprocessing.cli import pick_input_file, pick_preprocessed_file, pick_run_
 from preprocessing.evaluate import evaluate_normals
 from ransac.run import detect_storeys_only, run_ransac_on_detected
 from ransac.evaluate import evaluate_ransac
-from segmentation.clustering import run_clustering
+from segmentation.clustering import run_clustering, visualize_clustering_result
 from segmentation.region_growing import run_room_segmentation
 from segmentation.config import SegmentationConfig
+from pipeline_ui import reporter
 
 
 def prompt_choice(question: str, choices: list) -> str:
@@ -115,23 +116,30 @@ def stage_ransac(preprocessed_path: str):
     Run storey detection, confirm with user if multi-storey looks wrong,
     then run RANSAC on the detected storeys.
     """
-    print("\n" + "=" * 65)
-    print("  STAGE 2/4 — RANSAC (storey detection + plane extraction)")
-    print("=" * 65)
+    reporter.header("Stage 2/4 — RANSAC")
 
     force_single = False
+    detection = None
+    # Put the log next to the preprocessed file so it's easy to find.
+    log_dir = os.path.dirname(preprocessed_path)
+
     while True:
-        detection = detect_storeys_only(
-            preprocessed_path, force_single=force_single,
-        )
-        n = len(detection["storeys"])
-        print(f"\n  Storey detection: {n} storey(s) found.")
+        with reporter.stage("Storey detection", log_dir=log_dir) as s:
+            detection = detect_storeys_only(
+                preprocessed_path, force_single=force_single,
+            )
+            n = len(detection["storeys"])
+            s.bullet(
+                f"{n} storey{'s' if n != 1 else ''} detected"
+                + (" (forced single)" if force_single else "")
+            )
+            for st in detection["storeys"]:
+                s.bullet(
+                    f"Storey {st['storey_index']}: "
+                    f"{len(st['pcd'].points):,} points"
+                )
 
         if n > 1 and not force_single:
-            for s in detection["storeys"]:
-                idx = s["storey_index"]
-                pts = len(s["pcd"].points)
-                print(f"    Storey {idx}: {pts:,} points")
             choice = prompt_choice(
                 f"Building detected as {n} storeys. Does this look correct?",
                 [
@@ -141,13 +149,34 @@ def stage_ransac(preprocessed_path: str):
                 ],
             )
             if choice == "rerun":
-                print("  → Re-running detection with force_single_storey=True")
+                reporter.info("Re-running detection with force_single_storey=True")
                 force_single = True
                 continue
 
         break
 
-    run_folders = run_ransac_on_detected(detection)
+    n_storeys = len(detection["storeys"])
+    with reporter.stage("RANSAC plane detection", log_dir=log_dir) as s:
+        run_folders = run_ransac_on_detected(detection)
+
+        # Single-storey RANSAC ran in the main process, so its _ui() marker
+        # lines were already surfaced live by the reporter's marker tap.
+        # Multi-storey RANSAC ran in parallel workers whose stdout was
+        # redirected to per-worker log files — replay the markers now,
+        # grouped by storey, so the user sees the same structure.
+        if n_storeys > 1:
+            from pipeline_ui import _UI_MARKER
+            for i, folder in enumerate(run_folders, 1):
+                s.bullet(f"[bold]Storey {i}[/bold]")
+                wlog = os.path.join(folder, "_ransac_bullets.log")
+                if os.path.isfile(wlog):
+                    with open(wlog, encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if line.startswith(_UI_MARKER):
+                                payload = line[len(_UI_MARKER):].rstrip()
+                                if payload:
+                                    s.bullet(f"  {payload}")
+
     return run_folders
 
 
@@ -217,49 +246,56 @@ def stage_clustering(run_folders: list) -> list:
     Returns the list of run_folders that were successfully clustered.
     Returns None only if the user chose to stop entirely.
     """
-    print("\n" + "=" * 65)
-    print("  STAGE 3/4 — DBSCAN CLUSTERING")
-    print("=" * 65)
+    reporter.header("Stage 3/4 — DBSCAN Clustering")
 
     passed_folders = []
+    multi = len(run_folders) > 1
 
-    for run_folder in run_folders:
+    for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
-        print(f"\n  Folder:    {run_folder}")
-        print(f"  Base name: {base_name}")
 
         result = evaluate_ransac(run_folder, base_name)
         grade = result["grade"]
 
         if grade == "SKIP":
-            print("  Cannot evaluate — skipping health check.")
+            reporter.warn(f"{base_name}: cannot evaluate — skipping health check")
         elif grade != "PASS":
-            choices = [
-                ("Proceed to Clustering",                         "proceed"),
-                ("Skip this storey — continue with the rest",     "skip"),
-                ("Stop here — inspect outputs before continuing", "stop"),
-                ("Quit",                                          "quit"),
-            ]
             choice = prompt_choice(
-                f"RANSAC health: {grade}. How do you want to proceed?",
-                choices,
+                f"RANSAC health: {grade} ({base_name}). How do you want to proceed?",
+                [
+                    ("Proceed to Clustering",                         "proceed"),
+                    ("Skip this storey — continue with the rest",     "skip"),
+                    ("Stop here — inspect outputs before continuing", "stop"),
+                    ("Quit",                                          "quit"),
+                ],
             )
             if choice == "skip":
-                print(f"  Skipping {base_name}.")
+                reporter.info(f"Skipping {base_name}")
                 continue
             if choice == "stop":
-                print(f"\n  Stopping before clustering.")
-                print(f"  Inspect the outputs in:\n    {run_folder}")
-                print(f"  Then run clustering manually:\n"
-                      f"    python segmentation/clustering.py")
+                reporter.warn("Stopping before clustering.")
+                reporter.info(f"Inspect the outputs in: {run_folder}")
+                reporter.info("Then run clustering manually: "
+                              "python segmentation/clustering.py")
                 return None
 
-        print(f"\n  Running clustering on: {base_name}")
+        stage_label = (f"Clustering: Storey {idx}"
+                       if multi else "Clustering")
         try:
-            run_clustering(run_folder, base_name, visualize=True)
+            with reporter.stage(stage_label, log_dir=run_folder):
+                run_clustering(run_folder, base_name, visualize=False)
             passed_folders.append(run_folder)
+            # Open3D windows are blocking — show them *after* the reporter
+            # stage has finalized so the spinner doesn't sit open waiting
+            # for the user to close each window.
+            reporter.info(f"Opening clustering inspection windows for {base_name} "
+                          f"(close each to continue)")
+            try:
+                visualize_clustering_result(run_folder, base_name)
+            except Exception as ve:
+                reporter.warn(f"Could not open visualization: {ve}")
         except Exception as e:
-            print(f"\n  ERROR during clustering of {base_name}: {e}")
+            reporter.error(f"Clustering failed for {base_name}: {e}")
             if len(run_folders) > 1:
                 choice = prompt_choice(
                     "Clustering failed for this storey. What next?",
@@ -431,9 +467,7 @@ def stage_region_growing(run_folders: list) -> list:
 
 
 def main():
-    print("=" * 65)
-    print("  3D GEODATA PIPELINE")
-    print("=" * 65)
+    reporter.header("3D Geodata Pipeline")
 
     entry = prompt_choice(
         "Where would you like to start?",

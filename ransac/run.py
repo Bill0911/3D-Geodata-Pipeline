@@ -33,10 +33,31 @@ CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
 
 
 def _storey_worker(storey_ply_path, run_folder, base_name, storey_label):
-    """Worker for ProcessPoolExecutor — loads PLY and runs RANSAC."""
+    """Worker for ProcessPoolExecutor — loads PLY and runs RANSAC.
+
+    All stdout/stderr (Python prints, Open3D native logging, tracebacks)
+    is redirected into ``<run_folder>/_ransac_bullets.log`` so it cannot
+    interleave with the parent's live spinner. The orchestrator reads
+    the log after the worker finishes and surfaces the ``_ui()`` marker
+    lines as sub-bullets under "Storey N".
+    """
+    os.makedirs(run_folder, exist_ok=True)
+    log_path = os.path.join(run_folder, "_ransac_bullets.log")
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    # OS-level redirect so Open3D / C extensions are silenced too.
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(log_fd)
+    # Re-point Python-level streams at the new fd 1 / fd 2 with line buffering.
+    sys.stdout = os.fdopen(1, "w", buffering=1, encoding="utf-8",
+                            closefd=False)
+    sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8",
+                            closefd=False)
     pcd = o3d.io.read_point_cloud(storey_ply_path)
     print(f"\n  [{storey_label}] Worker started — {len(pcd.points):,} pts")
-    return process_single_storey(pcd, run_folder, base_name, storey_label)
+    result = process_single_storey(pcd, run_folder, base_name, storey_label)
+    result["_log_path"] = log_path
+    return result
 
 
 def detect_storeys_only(ply_path, cfg=None, force_single=False):
