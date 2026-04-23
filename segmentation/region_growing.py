@@ -1783,7 +1783,8 @@ def _postprocess_rooms(room_labels, n_regions, combined_barrier, grid_res, confi
 
 
 def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
-                        ceiling_points, grid_res, grid_info, config):
+                        ceiling_points, grid_res, grid_info, config,
+                        floor_height=0.0, vertical_axis=2, horiz_axes=(0, 1)):
     origin = grid_info['origin']
     rooms_data = []
 
@@ -1809,6 +1810,21 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             ceiling_ratio = ceiling_in_room / max(room_cells, 1)
             is_outdoor = ceiling_ratio < 0.5
 
+        # 3D bbox corners on the floor plane: horizontal bbox + floor Z
+        corners_2d = [
+            (float(bbox_min[0]), float(bbox_min[1])),
+            (float(bbox_min[0]), float(bbox_max[1])),
+            (float(bbox_max[0]), float(bbox_max[1])),
+            (float(bbox_max[0]), float(bbox_min[1])),
+        ]
+        corners_3d = []
+        for u, v in corners_2d:
+            c = [0.0, 0.0, 0.0]
+            c[horiz_axes[0]] = round(u, 3)
+            c[horiz_axes[1]] = round(v, 3)
+            c[vertical_axis] = round(float(floor_height), 3)
+            corners_3d.append(c)
+
         room_info = {
             'room_id': room_idx,
             'region_label': int(region_id),
@@ -1821,6 +1837,8 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             'bbox_max': [round(float(bbox_max[0]), 3), round(float(bbox_max[1]), 3)],
             'width_m': round(float(bbox_max[0] - bbox_min[0]), 2),
             'depth_m': round(float(bbox_max[1] - bbox_min[1]), 2),
+            'floor_z': round(float(floor_height), 3),
+            'corners_3d': corners_3d,
         }
         rooms_data.append(room_info)
 
@@ -2260,7 +2278,10 @@ def run_room_segmentation(run_folder, base_name, config=None):
     print("\n--- Computing Room Surface Areas ---")
     rooms_data = _compute_room_areas(
         valid_regions, room_labels, ceiling_coverage,
-        np.empty((0, 3)), grid_res, grid_info, config
+        np.empty((0, 3)), grid_res, grid_info, config,
+        floor_height=floor_height,
+        vertical_axis=vertical_axis,
+        horiz_axes=horiz_axes,
     )
 
     # ── Filter outdoor rooms ──
