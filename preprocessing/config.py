@@ -75,13 +75,13 @@ class PreprocessingConfig:
     def lidar_defaults(cls) -> "PreprocessingConfig":
         """Default parameters tuned for LiDAR point clouds (.ply, .las, .laz)."""
         return cls(
-            voxel_size=0.055,
+            voxel_size=0.065,
             coarse_voxel_size=None,
             nb_neighbors=16,
-            std_multiplier=2.0,
+            std_multiplier=1.9,
             normal_radius_multiplier=4,
             normal_max_nn=16,
-            consistency_threshold=0.77,
+            consistency_threshold=0.75,
             density_check_enabled=True,
             max_point_count=30_000_000,
             max_spatial_density=None,
@@ -92,13 +92,13 @@ class PreprocessingConfig:
     def gaussian_defaults(cls) -> "PreprocessingConfig":
         """Default parameters tuned for Gaussian Splatting clouds (.lcc)."""
         return cls(
-            voxel_size=0.04,
+            voxel_size=0.065,
             coarse_voxel_size=0.025,
             nb_neighbors=16,
-            std_multiplier=3.0,
+            std_multiplier=1.9,
             normal_radius_multiplier=6,
             normal_max_nn=30,
-            consistency_threshold=0.65,
+            consistency_threshold=0.95,
             density_check_enabled=True,
             max_point_count=2_000_000,
             max_spatial_density=None,

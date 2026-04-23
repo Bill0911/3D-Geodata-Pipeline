@@ -52,10 +52,7 @@ def _fmt(n: int) -> str:
     return f"{n:,}"
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Fast point-count extractors (header-based, no full load)
-# ═══════════════════════════════════════════════════════════════
-
 def _count_ply(path: str) -> int:
     """Parse vertex count from PLY ASCII header (no full load)."""
     with open(path, 'rb') as f:
@@ -99,10 +96,8 @@ def _get_point_count(path: str) -> Optional[int]:
     return fn(path) if fn else None
 
 
-# ═══════════════════════════════════════════════════════════════
-#  Spatial density (only computed when needed)
-# ═══════════════════════════════════════════════════════════════
 
+#  Spatial density (only computed when needed)
 def _density_las(path: str) -> Optional[float]:
     """Spatial density from LAS/LAZ header bounding box (pts/m²)."""
     try:
@@ -152,10 +147,7 @@ def _get_spatial_density(path: str) -> Optional[float]:
     return None                            # PLY: no fast bbox available
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Styled terminal warning box
-# ═══════════════════════════════════════════════════════════════
-
 def _build_warning_box(
     filename: str,
     point_count: int,
@@ -237,10 +229,7 @@ def _build_warning_box(
     return '\n'.join(lines)
 
 
-# ═══════════════════════════════════════════════════════════════
 #  Public API
-# ═══════════════════════════════════════════════════════════════
-
 def check_cloud_density(file_path: str, config) -> bool:
     """
     Pre-check point cloud density before preprocessing begins.

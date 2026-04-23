@@ -26,7 +26,7 @@ from .base import (
 )
 
 
-# ── Scan-type detection ───────────────────────────────────────────────────────
+# Scan-type detection
 _GAUSSIAN_FORMATS = {'.lcc'}
 _LIDAR_FORMATS    = {'.ply', '.las', '.laz'}
 
@@ -53,7 +53,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
     """
     print("\n── Normal Quality Evaluation ─────────────────────────────────────")
 
-    # ── Detect scan type from original file extension ─────────────────────────
+    # Detect scan type from original file extension
     if source_path is not None:
         ext = os.path.splitext(source_path)[1].lower()
         if ext in _GAUSSIAN_FORMATS:
@@ -77,12 +77,12 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
         print("  [SKIP] No normals found in file — cannot evaluate.")
         return {"grade": "SKIP", "aligned_frac": 0.0, "scan_type": scan_type}
 
-    # ── Detect vertical axis ──────────────────────────────────────────────────
+    # Detect vertical axis
     v_axis = detect_vertical_axis(points)
     axis_name = ["X", "Y", "Z"][v_axis]
     print(f"  Vertical axis detected: {axis_name} (axis {v_axis})")
 
-    # ── Compute alignment scores (shared with preprocessing.base) ─────────────
+    #Compute alignment scores (shared with preprocessing.base)
     metrics = compute_aligned_fraction(normals, v_axis)
     aligned_frac = metrics["aligned_frac"]
     n_horizontal = metrics["n_horizontal"]
@@ -90,7 +90,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
     n_total = metrics["n_total"]
     alignment = np.abs(normals[:, v_axis])
 
-    # ── Pass / Warn / Fail ────────────────────────────────────────────────────
+    # ── Pass / Warn / Fail
     if aligned_frac >= thresholds["pass"]:
         grade = "PASS"
         verdict_color = "green"
@@ -120,7 +120,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
     print(f"  Aligned total:      {aligned_frac*100:.1f}%")
     print(f"  RESULT: {grade} — {verdict}")
 
-    # ── Plot only fires on WARN / FAIL ────────────────────────────────────────
+    # Plot only fires on WARN / FAIL
     # A PASS grade means the cloud is good enough to trust blindly — skip the
     # histogram so the pipeline can continue to RANSAC without user interaction.
     if grade == "PASS":
@@ -130,7 +130,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
             "scan_type": scan_type,
         }
 
-    # ── Plot ──────────────────────────────────────────────────────────────────
+    # Plot
     fig, ax = plt.subplots(figsize=(9, 5))
     fig.patch.set_facecolor("#1e1e1e")
     ax.set_facecolor("#2b2b2b")

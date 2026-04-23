@@ -17,11 +17,9 @@ from scipy.spatial import cKDTree
 from .config import PreprocessingConfig
 
 
-# ═════════════════════════════════════════════════════════════════
 #  MODULE-LEVEL NORMAL HELPERS
 #  Shared between preprocessing strategies and evaluate.py so every
 #  subsystem computes alignment the same way.
-# ═════════════════════════════════════════════════════════════════
 
 VERTICAL_THRESHOLD = 0.15    # |n·v| ≤ this → wall-like normal
 HORIZONTAL_THRESHOLD = 0.85  # |n·v| ≥ this → floor/ceiling-like normal
@@ -227,9 +225,8 @@ class PreprocessingStrategy(ABC):
     def preprocess(self, file_path: str) -> str:
         pass
 
-    # ─────────────────────────────────────────────────────────────
+
     #  SHARED METHODS — called by both strategies
-    # ─────────────────────────────────────────────────────────────
 
     def _center_cloud(self, pcd: o3d.geometry.PointCloud) -> o3d.geometry.PointCloud:
         """Translate the point cloud so its center is at the origin."""

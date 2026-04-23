@@ -55,13 +55,13 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         print("GAUSSIAN PREPROCESSING PIPELINE")
         print("=" * 60)
 
-        # ── Step 1: Load .lcc with opacity + flatness ──
+        # Load .lcc with opacity + flatness
         print("\n[1/7] LOADING GAUSSIAN CLOUD (.lcc — ALL LODs)...")
         pcd, opacities, flatness = load_gaussian_cloud(file_path)
         n_raw = len(pcd.points)
         print(f"INITIAL GAUSSIAN CLOUD HAS {n_raw:,} SPLATS (all LODs combined).")
 
-        # ── Step 2: Opacity filter ──
+        # Opacity filter
         # Low-opacity splats are volumetric filler created by the 3DGS
         # optimizer to explain semi-transparent regions, view-dependent
         # reflections, and gaps. They don't represent solid geometry.
@@ -77,14 +77,13 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         if flatness is not None:
             flatness = flatness[keep_idx]
 
-        # ── Step 3: Center ──
         print(f"\n[3/7] CENTERING...")
         pcd = self._center_cloud(pcd)
         v_axis = detect_vertical_axis(np.asarray(pcd.points))
         axis_name = "XYZ"[v_axis]
         print(f"  Vertical axis detected: {axis_name} (axis {v_axis})")
 
-        # ── Step 4: Adaptive flatness loop ──
+        # Adaptive flatness loop
         # Replaces the old hardcoded flatness filter + splat-normal fast-path.
         # Iteratively tightens the flatness threshold and re-estimates PCA
         # normals until aligned_frac reaches target or point floor is hit.
@@ -98,7 +97,7 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
                   f"downsample + PCA pipeline...")
             pcd = self._fallback_pipeline(pcd)
 
-        # ── Step 5: Bilateral normal smoothing ──
+        # Bilateral normal smoothing
         if cfg.bilateral_smoothing:
             print(f"\n[5/7] BILATERAL NORMAL SMOOTHING "
                   f"({cfg.bilateral_iterations} iter, "
@@ -113,7 +112,7 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             )
             self._report_alignment(pcd, v_axis, label="post-bilateral")
 
-        # ── Step 6: Manhattan snap ──
+        # Manhattan snap
         if cfg.manhattan_snap:
             print(f"\n[6/7] MANHATTAN SNAP "
                   f"(tolerance {cfg.manhattan_tolerance_deg}°)...")
@@ -122,7 +121,7 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             )
             self._report_alignment(pcd, v_axis, label="post-manhattan")
 
-        # ── Step 7: Save ──
+        # Save
         # Orient consistently before save so downstream stages that care
         # about normal sign have a clean signal.
         pcd.orient_normals_consistent_tangent_plane(k=15)
@@ -142,9 +141,6 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
 
         return pcd_path
 
-    # ─────────────────────────────────────────────────────────────
-    #  ADAPTIVE FLATNESS LOOP
-    # ─────────────────────────────────────────────────────────────
 
     def _adaptive_flatness_loop(
         self,
@@ -286,10 +282,8 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
 
         return sub
 
-    # ─────────────────────────────────────────────────────────────
-    #  FALLBACK (no flatness metadata available)
-    # ─────────────────────────────────────────────────────────────
 
+    #  FALLBACK (no flatness metadata available)
     def _fallback_pipeline(
         self, pcd: o3d.geometry.PointCloud,
     ) -> o3d.geometry.PointCloud:
@@ -303,10 +297,8 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         pcd = self._estimate_normals(pcd)
         return pcd
 
-    # ─────────────────────────────────────────────────────────────
-    #  DIAGNOSTICS
-    # ─────────────────────────────────────────────────────────────
 
+    #  DIAGNOSTICS
     def _report_alignment(
         self,
         pcd: o3d.geometry.PointCloud,
