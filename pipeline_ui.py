@@ -109,15 +109,6 @@ class _StageState:
 
 
 class Reporter:
-    """Claude-Code-style reporter with stage spinners + curated bullets.
-
-    Typical use from ``run_pipeline.py``::
-
-        with reporter.stage("RANSAC", log_dir=run_folder) as s:
-            result = run_ransac_on_detected(detection)
-            s.bullet(f"{len(result)} run folder(s)")
-    """
-
     def __init__(self, console: Console = _console) -> None:
         self.console = console
         self._stage: Optional[_StageState] = None
@@ -127,6 +118,22 @@ class Reporter:
         _silence_open3d()
 
     # ── top-level helpers (no stage active) ─────────────────────────
+
+    def banner(self) -> None:
+        """Print the Emit IT product banner at pipeline startup."""
+        T = "#00E5CC"   # brand teal
+        lines = [
+            "",
+            f"    [bold {T}]░░░░░░░░░░░░░░░░░░░░░░[/bold {T}]",
+            "",
+            f"        [bold {T}]E M I T - I T[/bold {T}]",
+            f"   [dim]3D Segmentation Pipeline[/dim]",
+            "",
+            f"    [bold {T}]░░░░░░░░░░░░░░░░░░░░░░[/bold {T}]",
+            "",
+        ]
+        for line in lines:
+            self.console.print(line, highlight=True)
 
     def header(self, title: str) -> None:
         self.console.print()

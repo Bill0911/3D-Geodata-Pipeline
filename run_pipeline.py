@@ -38,6 +38,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import questionary
+from questionary import Style
 
 from preprocessing import run_preprocessing
 from preprocessing.cli import pick_input_file, pick_preprocessed_file, pick_run_folder
@@ -50,6 +51,17 @@ from segmentation.config import SegmentationConfig
 from pipeline_ui import reporter
 
 
+# Brand-styled questionary prompts: teal `»` pointer + highlighted choice.
+# `blink` is the closest prompt_toolkit gets to animation (real color cycling
+# would need a background thread, which questionary's blocking loop forbids).
+BRAND_STYLE = Style([
+    ("pointer",     "fg:#00E5CC bold blink"),
+    ("highlighted", "fg:#00E5CC bold"),
+    ("qmark",       "fg:#00E5CC bold"),
+    ("answer",      "fg:#00E5CC bold"),
+])
+
+
 def prompt_choice(question: str, choices: list) -> str:
     """
     Show an interactive arrow-key selection prompt.
@@ -60,7 +72,9 @@ def prompt_choice(question: str, choices: list) -> str:
     """
     labels = [label for label, _ in choices]
     try:
-        answer = questionary.select(question, choices=labels).ask()
+        answer = questionary.select(
+            question, choices=labels, style=BRAND_STYLE,
+        ).ask()
     except KeyboardInterrupt:
         answer = None
 
@@ -467,8 +481,7 @@ def stage_region_growing(run_folders: list) -> list:
 
 
 def main():
-    reporter.header("3D Geodata Pipeline")
-
+    reporter.banner()
     entry = prompt_choice(
         "Where would you like to start?",
         [
