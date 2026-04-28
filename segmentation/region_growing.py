@@ -44,6 +44,13 @@ SegmentationConfig = _mod.SegmentationConfig
 
 from file_loader import load_point_cloud
 
+# Reporter plumbing — lines prefixed with _UI_MARKER are surfaced as rich
+# bullets by pipeline_ui.Reporter; everything else is captured to the log.
+_UI_MARKER = "\x1eUI\x1e"
+
+def _ui(msg: str) -> None:
+    print(f"{_UI_MARKER}{msg}", flush=True)
+
 
 def points_to_grid(pts_2d, origin, grid_res, rows, cols):
     """Rasterize 2D points into a binary occupancy grid."""
@@ -253,7 +260,6 @@ def augment_wall_barrier_from_rest(rest_points, wall_grid, floor_height,
 
     n_full_height = int(np.sum(full_height_mask))
     if n_full_height == 0:
-        print("  REST wall augmentation: no full-height columns found")
         return wall_grid.copy()
 
     struct_4c = ndimage.generate_binary_structure(2, 1)
@@ -306,10 +312,8 @@ def augment_wall_barrier_from_rest(rest_points, wall_grid, floor_height,
     augmented = wall_grid | thin_walls
     n_new = int(np.sum(augmented)) - int(np.sum(wall_grid))
 
-    print(f"  REST wall augmentation: {n_full_height} full-height cells, "
-          f"{n_thick_removed} thick-blob cells removed, "
-          f"{n_ext_removed} wall-extension cells removed, "
-          f"{n_new} new wall barrier cells added")
+    _ui(f"REST augmentation: +{n_new} wall cells ({n_full_height} full-height, "
+        f"{n_thick_removed} thick-blob removed)")
 
     return augmented
 
@@ -329,14 +333,10 @@ def _load_wall_segments(run_folder, base_name, wall_points, plane_data, config):
     seg_path = os.path.join(run_folder, f"{base_name}_wall_segments.npy")
     if os.path.exists(seg_path):
         segments = np.load(seg_path, allow_pickle=True)
-        print(f"    Loaded {len(segments)} wall segments from {os.path.basename(seg_path)}")
         return list(segments)
 
-    # Fallback: re-cluster by nearest plane equation
-    print("    wall_segments.npy not found — re-clustering from plane equations")
     wall_planes = plane_data.get('wall_planes', [])
     if not wall_planes:
-        print("    WARNING: no wall planes in plane_data, returning empty")
         return []
 
     plane_eqs = np.array([list(p[0]) for p in wall_planes])  # (K, 4)
@@ -363,8 +363,6 @@ def _load_wall_segments(run_folder, base_name, wall_points, plane_data, config):
                 'points': pts,
             })
 
-    print(f"    Re-clustered into {len(segments)} wall segments "
-          f"(max dist = {max_dist:.4f} m)")
     return segments
 
 
@@ -546,16 +544,12 @@ def _build_wall_line_barrier(wall_points, plane_data, horiz_axes,
 
     Returns (wall_barrier, doorways).
     """
-    print("\n  --- Wall-Line Barrier Construction (Approach A) ---")
-
     # 1. Load or reconstruct per-plane wall segments
     segments_data = _load_wall_segments(
         run_folder, base_name, wall_points, plane_data, config
     )
 
     if not segments_data:
-        print("    WARNING: no wall segments available, falling back to raw points")
-        from skimage.draw import line as bresenham_line
         wall_2d = wall_points[:, horiz_axes]
         barrier = points_to_grid(wall_2d, origin, grid_res, rows, cols)
         return barrier, []
@@ -578,15 +572,10 @@ def _build_wall_line_barrier(wall_points, plane_data, horiz_axes,
         )
         all_line_segments.extend(line_segs)
 
-    print(f"    Fitted {len(all_line_segments)} line segments from "
-          f"{len(segments_data)} wall clusters")
-
     # 3. Detect and close gaps
     closing_segs, doorways = _detect_and_close_wall_gaps(
         all_line_segments, config
     )
-    print(f"    Gap analysis: {len(closing_segs)} artifact gaps closed, "
-          f"{len(doorways)} doorways identified")
 
     # 4. Combine original + closing segments and rasterize
     all_segs_to_draw = all_line_segments + closing_segs
@@ -599,10 +588,6 @@ def _build_wall_line_barrier(wall_points, plane_data, horiz_axes,
         struct_4conn = ndimage.generate_binary_structure(2, 1)
         wall_barrier = ndimage.binary_dilation(wall_barrier, struct_4conn,
                                                 iterations=1)
-        print(f"    Dilated barrier by 1 cell (grid_res={grid_res:.3f} > 50mm)")
-
-    n_barrier_cells = int(np.sum(wall_barrier))
-    print(f"    Wall-line barrier: {n_barrier_cells:,} cells")
 
     return wall_barrier, doorways
 
@@ -651,8 +636,7 @@ def _load_inputs(run_folder, base_name):
             enhanced_pts = np.vstack([raw_floor_pts, floor_from_filled])
             floor_pcd = o3d.geometry.PointCloud()
             floor_pcd.points = o3d.utility.Vector3dVector(enhanced_pts)
-            print(f"  Floor enhanced: {len(enhanced_pts):,} pts "
-                  f"(raw {len(raw_floor_pts):,} + filled {len(floor_from_filled):,})")
+            pass  # floor enhancement detail goes to log
         else:
             floor_pcd = raw_floor_pcd
     else:
@@ -685,9 +669,6 @@ def _build_grids(structural_2d, floor_2d, wall_2d, grid_res, config):
     grid_cols = int(np.ceil((extent[0] - origin[0]) / grid_res)) + 1
     grid_rows = int(np.ceil((extent[1] - origin[1]) / grid_res)) + 1
 
-    print(f"  Grid size: {grid_rows} rows x {grid_cols} cols "
-          f"({grid_rows * grid_cols:,} cells)")
-
     struct_8conn = ndimage.generate_binary_structure(2, 2)
     struct_4conn = ndimage.generate_binary_structure(2, 1)
 
@@ -712,9 +693,6 @@ def _build_grids(structural_2d, floor_2d, wall_2d, grid_res, config):
         wall_barrier = wall_barrier | wall_grid
     else:
         wall_barrier = wall_closed
-
-    print(f"  Envelope cells:        {np.sum(envelope_filled):,}")
-    print(f"  Wall barrier cells:    {np.sum(wall_barrier):,}")
 
     grid_info = {
         'origin': origin,
@@ -769,12 +747,6 @@ def _remove_floating_wall_fragments(wall_barrier, grid_info, grid_res, config):
         n_removed += 1
         n_removed_cells += int(np.sum(wall_comp))
 
-    if n_removed > 0:
-        print(f"  Floating wall removal: {n_removed} fragments removed "
-              f"({n_removed_cells} cells, min length "
-              f"{config.wall_min_real_length_m:.2f} m)")
-    else:
-        print("  Floating wall removal: no fragments found")
     return wall_barrier & ~removed
 
 
@@ -808,7 +780,6 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     from scipy.spatial import cKDTree
 
     if not config.doorway_seal_enabled:
-        print("  [D] Doorway gap sealing: DISABLED")
         return np.zeros_like(wall_barrier)
 
     # ── Find wall endpoints ──
@@ -826,7 +797,6 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     endpoint_mask = wall_barrier & (neighbor_count == 1)
     ep_rows, ep_cols = np.where(endpoint_mask)
     if len(ep_rows) < 2:
-        print("  [D] Doorway gap sealing: no endpoints found")
         return np.zeros_like(wall_barrier)
 
     ep_coords = np.column_stack([ep_rows, ep_cols]).astype(float)
@@ -902,9 +872,6 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
                 doorway_barrier[rr, cc] = True
         n_sealed += 1
 
-    print(f"  [D] Doorway gap sealing: {n_sealed} gaps sealed "
-          f"({len(ep_rows)} endpoints, range {config.doorway_seal_min_m:.2f}–"
-          f"{config.doorway_seal_max_m:.2f} m)")
     return doorway_barrier
 
 
@@ -940,12 +907,6 @@ def _compute_apartment_interior(envelope_filled, floor_grid, wall_barrier,
         if np.any(component_mask & seed_cells):
             apartment_interior = apartment_interior | component_mask
 
-    n_interior = np.sum(apartment_interior)
-    if n_ceiling_seed > 0:
-        print(f"  Seed: floor + ceiling ({n_ceiling_seed:,} ceiling-only cells)")
-    print(f"  Interior cells:        {n_interior:,} "
-          f"(~= {n_interior * (1)**2:.2f} m2)")
-
     return apartment_interior, floor_seed
 
 
@@ -966,7 +927,6 @@ def _detect_ceiling_gaps(apartment_interior, ceiling_2d, grid_info, config):
     if not config.ceiling_gap_enabled or len(ceiling_2d) < 100:
         return ceiling_barrier, ceiling_coverage
 
-    print("\n  [A] Ceiling-gap detection...")
     ceiling_grid = points_to_grid(ceiling_2d, origin, grid_res_local, rows, cols)
 
     ceiling_coverage = ndimage.binary_dilation(
@@ -984,10 +944,6 @@ def _detect_ceiling_gaps(apartment_interior, ceiling_2d, grid_info, config):
             ndimage.binary_dilation(no_ceiling_zone, struct_4conn, iterations=1)
         )
         ceiling_barrier = boundary_ceiling & apartment_interior
-        print(f"  Ceiling-gap barrier: {np.sum(ceiling_barrier):,} cells added")
-    else:
-        print("  No significant no-ceiling zone detected")
-
     return ceiling_barrier, ceiling_coverage
 
 
@@ -1097,19 +1053,10 @@ def _detect_bottlenecks(room_labels, n_regions, apartment_interior,
     bottleneck_barrier = np.zeros((rows, cols), dtype=bool)
 
     if not config.bottleneck_enabled:
-        print("\n  [B] Bottleneck detection: DISABLED")
         return room_labels, n_regions, bottleneck_barrier, combined_barrier
 
     min_erosion = max(1, round(config.bottleneck_min_width_m / (2 * grid_res)))
     max_erosion = max(min_erosion + 1, round(config.bottleneck_max_width_m / (2 * grid_res)))
-
-    print("\n  [B] Bottleneck detection (with doorway validation)...")
-    print(f"  Doorway range: {config.bottleneck_min_width_m:.2f}–"
-          f"{config.bottleneck_max_width_m:.2f} m  "
-          f"→ erosion {min_erosion}–{max_erosion} cells "
-          f"(grid_res={grid_res:.4f} m)")
-    print(f"  Validation: max_aspect={config.bottleneck_max_aspect_ratio}, "
-          f"wall_search={config.bottleneck_wall_search_m:.2f} m")
 
     min_room_cells = int(config.min_room_area_m2 / (grid_res ** 2))
     min_check_cells = min_room_cells * 3
@@ -1267,27 +1214,14 @@ def _detect_bottlenecks(room_labels, n_regions, apartment_interior,
                 if is_doorway:
                     bottleneck_barrier = bottleneck_barrier | neck_cells
                     n_bottlenecks_found += 1
-                    print(f"  Region {region_id} ({region_area_m2:.1f} m2): "
-                          f"ACCEPTED — {reason}, erosion={best_split_erosion} "
-                          f"-> {n_valid_frags} fragments "
-                          f"({', '.join(f'{a:.1f}' for a in frag_areas)} m2)")
                 else:
                     n_rejected += 1
-                    print(f"  Region {region_id} ({region_area_m2:.1f} m2): "
-                          f"REJECTED — {reason}")
-
-    if n_bottlenecks_found > 0 or n_rejected > 0:
-        print(f"\n  Doorway validation: {n_bottlenecks_found} accepted, "
-              f"{n_rejected} rejected")
 
     if n_bottlenecks_found > 0:
-        print(f"  Adding {n_bottlenecks_found} bottleneck barriers, re-labeling...")
         combined_barrier = combined_barrier | bottleneck_barrier
         walkable_grid = apartment_interior & ~combined_barrier
         room_labels, n_regions = ndimage.label(walkable_grid, structure=label_structure)
-        print(f"  Regions after bottleneck split: {n_regions}")
-    else:
-        print("  No validated doorways found")
+        _ui(f"Bottleneck: {n_bottlenecks_found} doorway split(s) → {n_regions} regions")
 
     return room_labels, n_regions, bottleneck_barrier, combined_barrier
 
@@ -1398,7 +1332,6 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     from skimage.segmentation import watershed
     from skimage.feature import peak_local_max
 
-    print("\n--- Watershed Room Splitting (Approach B) ---")
 
     walkable = apartment_interior & ~combined_barrier
 
@@ -1419,12 +1352,8 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     )
 
     if len(coords) <= 1:
-        print(f"  Found {len(coords)} seed(s) — no splitting needed")
         watershed_barrier = np.zeros_like(walkable, dtype=bool)
         return room_labels, n_regions, watershed_barrier, combined_barrier
-
-    print(f"  Found {len(coords)} room seeds (min_dist={min_marker_dist_cells} cells, "
-          f"threshold={saddle_threshold_m:.2f} m)")
 
     # 3. Create markers
     markers = np.zeros(dist.shape, dtype=np.int32)
@@ -1523,12 +1452,6 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
             uf.union(a, b)
             n_merged += 1
 
-    override_str = (f", {n_3d_overrides} kept by 3D wall check"
-                    if config.saddle_wall_check_enabled else "")
-    print(f"  Saddle filtering: {n_merged} boundaries merged"
-          f"{override_str} "
-          f"(saddle_max={config.watershed_saddle_max_m:.2f} m, "
-          f"ratio_max={config.watershed_saddle_ratio:.2f})")
 
     # Remap labels through union-find
     label_map = {}
@@ -1582,10 +1505,7 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         )
 
     combined_barrier = combined_barrier | watershed_barrier
-
-    print(f"  Watershed result: {n_final} rooms "
-          f"({int(np.sum(watershed_barrier)):,} boundary cells)")
-
+    _ui(f"Watershed: {n_final} rooms found")
     return final_labels, n_final, watershed_barrier, combined_barrier
 
 
@@ -1618,10 +1538,7 @@ def _split_oversized_rooms(room_labels, n_regions, apartment_interior,
     splits = 0
 
     if not config.voronoi_enabled:
-        print("\n  [C] Oversized room splitting (Voronoi): DISABLED")
         return room_labels, n_regions, voronoi_barrier, combined_barrier
-
-    print("\n  [C] Oversized room splitting (Voronoi)...")
 
     for region_id in range(1, n_regions + 1):
         region_mask = room_labels == region_id
@@ -1717,26 +1634,18 @@ def _split_oversized_rooms(room_labels, n_regions, apartment_interior,
                  for fid in valid_frag_ids],
                 reverse=True
             )
-            print(f"  Region {region_id} ({region_area_m2:.1f} m2): "
-                  f"Voronoi split → {len(valid_frag_ids)} rooms "
-                  f"(erosion={best_erosion}, "
-                  f"areas: {', '.join(f'{a:.1f}' for a in frag_areas)} m2)")
-
     if splits > 0:
         combined_barrier = combined_barrier | voronoi_barrier
         walkable_grid = apartment_interior & ~combined_barrier
         room_labels, n_regions = ndimage.label(
             walkable_grid, structure=label_structure
         )
-        print(f"  Voronoi result: {n_regions} regions ({splits} split(s))")
-    else:
-        print("  No oversized rooms to split")
+        _ui(f"Voronoi: {splits} oversized split(s) → {n_regions} regions")
 
     return room_labels, n_regions, voronoi_barrier, combined_barrier
 
 
 def _postprocess_rooms(room_labels, n_regions, combined_barrier, grid_res, config):
-    print("\n--- Post-Processing & Filtering ---")
     for region_id in range(1, n_regions + 1):
         region_mask = room_labels == region_id
         region_filled = ndimage.binary_fill_holes(region_mask)
@@ -1769,16 +1678,9 @@ def _postprocess_rooms(room_labels, n_regions, combined_barrier, grid_res, confi
             continue
         if area >= config.min_room_area_m2:
             valid_regions.append((region_id, area))
-            print(f"  Region {region_id}: {area:.2f} m2 OK")
         else:
             discarded_regions.append((region_id, area))
 
-    if discarded_regions:
-        total_discarded = sum(a for _, a in discarded_regions)
-        print(f"  Discarded {len(discarded_regions)} tiny regions "
-              f"(total {total_discarded:.3f} m2)")
-
-    print(f"\n  Valid rooms: {len(valid_regions)}")
     return room_labels, valid_regions, discarded_regions
 
 
@@ -1842,12 +1744,6 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
         }
         rooms_data.append(room_info)
 
-        outdoor_tag = " [OUTDOOR]" if is_outdoor else ""
-        print(f"  Room {room_idx}: {final_area:.2f} m2 "
-              f"(grid: {grid_area:.2f}, alpha: {alpha_area:.2f}) | "
-              f"Size: {room_info['width_m']:.1f} x {room_info['depth_m']:.1f} m"
-              f"{outdoor_tag}")
-
     return rooms_data
 
 
@@ -1889,8 +1785,6 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
     json_path = os.path.join(run_folder, f"{base_name}_rooms.json")
     with open(json_path, 'w') as f:
         json.dump(output_json, f, indent=2)
-    print(f"  Saved: {json_path}")
-
     return json_path, total_area, indoor_area, outdoor_area
 
 
@@ -2041,7 +1935,6 @@ def _save_room_map(rooms_data, valid_regions, room_labels, combined_barrier,
     map_path = os.path.join(run_folder, f"{base_name}_room_map.png")
     fig.savefig(map_path, dpi=200, bbox_inches='tight',
                 facecolor='white', edgecolor='none')
-    print(f"  Saved: {map_path}")
     plt.close(fig)
 
     return map_path
@@ -2070,34 +1963,24 @@ def run_room_segmentation(run_folder, base_name, config=None):
     if config is None:
         config = SegmentationConfig()
 
-    print("=" * 60)
-    print("  REGION GROWING — ROOM SEGMENTATION & SURFACE AREA")
-    print("=" * 60)
-
-    print("\n--- Loading Data ---")
     floor_pcd, walls_pcd, plane_data = _load_inputs(run_folder, base_name)
 
     ransac_threshold = plane_data['threshold']
-    print(f"  Floor points:   {len(floor_pcd.points):,}")
-    print(f"  Wall points:    {len(walls_pcd.points):,}")
-    print(f"  RANSAC thresh:  {ransac_threshold:.4f} m")
+    _ui(f"Loaded  floor {len(floor_pcd.points):,} pts · walls {len(walls_pcd.points):,} pts · thresh {ransac_threshold:.4f} m")
 
     floor_points = np.asarray(floor_pcd.points)
     wall_points = np.asarray(walls_pcd.points)
 
     all_pts = np.vstack([floor_points, wall_points])
     vertical_axis, horiz_axes, vertical_axis_name = detect_axes(all_pts)
-    print(f"  Vertical axis:  {vertical_axis_name} (index {vertical_axis})")
 
     # ── Build grids ──
-    print("\n--- Building 2D Occupancy Grids ---")
-
     structural_2d, floor_2d, wall_2d = _build_structural_envelope(
         floor_points, wall_points, horiz_axes
     )
 
     grid_res = auto_grid_resolution(floor_points)
-    print(f"  Auto grid resolution: {grid_res:.4f} m")
+    _ui(f"Grid resolution: {grid_res:.4f} m · vertical axis: {vertical_axis_name}")
 
     envelope_filled, floor_grid, wall_barrier, grid_info = _build_grids(
         structural_2d, floor_2d, wall_2d, grid_res, config
@@ -2122,7 +2005,6 @@ def run_room_segmentation(run_folder, base_name, config=None):
     if not os.path.exists(rest_path):
         rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
     if os.path.exists(rest_path):
-        print(f"\n  Loading REST for wall augmentation: {os.path.basename(rest_path)}")
         rest_pcd = load_point_cloud(rest_path)
         rest_points = np.asarray(rest_pcd.points)
         floor_height = np.median(floor_points[:, vertical_axis])
@@ -2135,21 +2017,13 @@ def run_room_segmentation(run_folder, base_name, config=None):
             grid_info['rows'], grid_info['cols'],
             min_height_coverage=config.rest_wall_min_height_coverage,
         )
-        print(f"  Wall barrier cells (after REST augmentation): "
-              f"{np.sum(wall_barrier):,}")
-    else:
-        print(f"\n  WARNING: REST file not found, skipping wall augmentation")
-        print(f"    Checked: {os.path.join(run_folder, f'{base_name}_rest.ply')}")
-        print(f"    Checked: {os.path.join(run_folder, f'{base_name}_rest_clustered.ply')}")
 
     # ── Remove floating ghost-wall fragments ──
-    print("\n  Removing floating wall fragments...")
     wall_barrier = _remove_floating_wall_fragments(
         wall_barrier, grid_info, grid_res, config
     )
 
     # ── Seal doorway gaps before flood-fill ──
-    print("\n  Sealing doorway gaps...")
     doorway_seal = _seal_doorway_gaps(wall_barrier, grid_res, config)
     if np.any(doorway_seal):
         wall_barrier = wall_barrier | doorway_seal
@@ -2168,7 +2042,6 @@ def run_room_segmentation(run_folder, base_name, config=None):
     # ── Compute apartment interior ──
     # Seeded by floor AND ceiling points so rooms whose floors are blocked by
     # furniture still get reached by the flood-fill.
-    print("\n  Computing apartment interior (flood-fill through envelope)...")
     apartment_interior, floor_seed = _compute_apartment_interior(
         envelope_filled, floor_grid, wall_barrier, grid_info, config,
         ceiling_grid=ceiling_grid
@@ -2193,16 +2066,8 @@ def run_room_segmentation(run_folder, base_name, config=None):
                 ceiling_grid, struct_8conn, iterations=coverage_iters
             )
             structural_coverage = floor_coverage | ceiling_coverage_cov
-            print(f"  Coverage filter: using floor + ceiling signals "
-                  f"({np.sum(floor_coverage):,} floor cells, "
-                  f"{np.sum(ceiling_coverage_cov):,} ceiling cells)")
 
-        n_before = int(np.sum(apartment_interior))
         apartment_interior = apartment_interior & structural_coverage
-        n_removed = n_before - int(np.sum(apartment_interior))
-        if n_removed > 0:
-            print(f"  Coverage filter: removed {n_removed:,} phantom cells "
-                  f"(>{config.floor_coverage_max_dist_m:.2f}m from floor/ceiling points)")
 
     # ── Barrier detection (ceiling-gap only if enabled) ──
     rows, cols = apartment_interior.shape
@@ -2223,23 +2088,17 @@ def run_room_segmentation(run_folder, base_name, config=None):
     walkable_grid = apartment_interior & ~combined_barrier
 
     # ── Region growing (label connected components) ──
-    print("\n--- Region Growing (Flood-Fill Segmentation) ---")
     if config.connectivity == 4:
         label_structure = ndimage.generate_binary_structure(2, 1)
     else:
         label_structure = ndimage.generate_binary_structure(2, 2)
 
     room_labels, n_regions = ndimage.label(walkable_grid, structure=label_structure)
-    print(f"  Initial regions found: {n_regions}")
+    _ui(f"Flood-fill: {n_regions} initial regions")
 
     # ── Build RANSAC wall-plane data for saddle check (if enabled) ──
     floor_height = float(np.median(floor_points[:, vertical_axis]))
     plane_eqs, ransac_threshold_3d = _build_wall_plane_data(plane_data, config)
-    if config.saddle_wall_check_enabled:
-        n_planes = 0 if plane_eqs is None else len(plane_eqs)
-        print(f"\n  [3D] Saddle wall-plane check ENABLED "
-              f"({n_planes} RANSAC wall planes, "
-              f"tol=2×{ransac_threshold_3d:.4f} m)")
 
     # Room splitting: watershed (new) or bottleneck (legacy)
     if config.room_split_mode == "watershed":
@@ -2275,7 +2134,6 @@ def run_room_segmentation(run_folder, base_name, config=None):
     )
 
     # ── Compute areas ──
-    print("\n--- Computing Room Surface Areas ---")
     rooms_data = _compute_room_areas(
         valid_regions, room_labels, ceiling_coverage,
         np.empty((0, 3)), grid_res, grid_info, config,
@@ -2299,10 +2157,8 @@ def run_room_segmentation(run_folder, base_name, config=None):
                 room['room_id'] = new_idx
             valid_regions = new_valid_regions
             rooms_data = indoor_rooms
-            print(f"\n  Excluded {n_excluded} outdoor room(s) from output")
 
     # ── Save outputs ──
-    print("\n--- Generating Outputs ---")
     json_path, total_area, indoor_area, outdoor_area = _save_json(
         rooms_data, run_folder, base_name, grid_res,
         vertical_axis_name, horiz_axes, config
@@ -2318,22 +2174,13 @@ def run_room_segmentation(run_folder, base_name, config=None):
     )
 
     # ── Summary ──
-    print("\n" + "=" * 60)
-    print("  REGION GROWING COMPLETE")
-    print("=" * 60)
-    print(f"\n  Rooms detected:     {len(rooms_data)}")
-    print(f"  Total walkable area: {total_area:.2f} m2")
-    print(f"  Grid resolution:    {grid_res:.4f} m")
-    print(f"  Discarded regions:  {len(discarded_regions)} "
-          f"(< {config.min_room_area_m2} m2)")
-    print()
+    _ui(f"{len(rooms_data)} room(s) · total {total_area:.2f} m²"
+        + (f" · {len(discarded_regions)} tiny region(s) discarded"
+           if discarded_regions else ""))
     for r in rooms_data:
-        print(f"    Room {r['room_id']:2d}:  {r['area_m2']:6.2f} m2  "
-              f"({r['width_m']:.1f}x{r['depth_m']:.1f}m)")
-    print()
-    print(f"  Outputs:")
-    print(f"    {json_path}")
-    print(f"    {map_path}")
+        outdoor_tag = "  [outdoor]" if r.get('is_outdoor') else ""
+        _ui(f"  Room {r['room_id']:2d}   {r['area_m2']:6.2f} m²"
+            f"   {r['width_m']:.1f} × {r['depth_m']:.1f} m{outdoor_tag}")
 
     return {
         'rooms_data': rooms_data,

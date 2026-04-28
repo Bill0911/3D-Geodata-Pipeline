@@ -10,21 +10,33 @@ from typing import List, Optional
 
 from rich.console import Console, Group
 from rich.live import Live
-from rich.spinner import Spinner
 from rich.text import Text
 
+# Brand teal used throughout the pipeline UI — applied to the static bullet
+# painted after a stage completes (see ``Reporter._paint_final``).
+_TEAL = "#00E5CC"
 
-# Shared console — pinned to the *original* stdout so the Live spinner keeps
-# rendering even while ``Reporter.stage`` has redirected ``sys.stdout`` into
-# the marker tap. Without this pin, Live's frames would be routed into the
-# tap (treated as non-marker noise, written to the log file) and the user
-# would see nothing until the stage ended.
+
+class _PulseBullet:
+
+    _BULLET_COLOR = "grey50"
+    _FRAMES = [True, False]   # True = visible, False = blank
+    _INTERVAL = 0.5           # seconds per frame → 1 s full blink cycle
+
+    def __init__(self, text=""):
+        self.text = text
+        self._start: Optional[float] = None
+
+    def __rich_console__(self, console, options):
+        if self._start is None:
+            self._start = time.time()
+        idx = int((time.time() - self._start) / self._INTERVAL) % len(self._FRAMES)
+        bullet = ("●", self._BULLET_COLOR) if self._FRAMES[idx] else (" ", "")
+        yield Text.assemble(bullet, " ", self.text)
+
+
 _console = Console(file=sys.__stdout__, highlight=False, soft_wrap=False)
 
-# Must match the prefixes in the stage modules (e.g. ransac/pipeline.py,
-# segmentation/clustering.py). ``_UI_MARKER`` -> append bullet.
-# ``_UI_PROGRESS`` -> in-place progress bullet, keyed by a stable id so
-# repeated ticks replace the previous render instead of stacking up.
 _UI_MARKER = "\x1eUI\x1e"
 _UI_PROGRESS = "\x1eUIP\x1e"
 
@@ -188,7 +200,7 @@ class Reporter:
 
         self._stage = state
 
-        spinner = Spinner("dots", text=self._spinner_text())
+        spinner = _PulseBullet(text=self._spinner_text())
         live = Live(spinner, console=self.console, refresh_per_second=12,
                     transient=True)
         self._live = live
@@ -305,7 +317,7 @@ class Reporter:
                 self._stderr_redirect.__enter__()
             if live is not None and state is not None:
                 # Rebuild a fresh Live — the old one is finished.
-                spinner = Spinner("dots", text=self._spinner_text())
+                spinner = _PulseBullet(text=self._spinner_text())
                 new_live = Live(spinner, console=self.console,
                                 refresh_per_second=12, transient=True)
                 self._live = new_live
@@ -328,14 +340,14 @@ class Reporter:
         live = self._live
         if state is None or live is None:
             return
-        spinner = Spinner("dots", text=self._spinner_text())
+        spinner = _PulseBullet(text=self._spinner_text())
         group = Group(spinner, *state.bullets)
         live.update(group)
 
     def _paint_final(self, state: _StageState) -> None:
         elapsed = time.time() - state.start
         if state.status == "ok":
-            marker = "[green]●[/green]"
+            marker = f"[{_TEAL}]●[/]"
             suffix = f"[dim]({elapsed:.1f}s)[/dim]"
         else:
             marker = "[red]●[/red]"

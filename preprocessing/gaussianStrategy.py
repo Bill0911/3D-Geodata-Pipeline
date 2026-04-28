@@ -37,6 +37,7 @@ from .base import (
     compute_aligned_fraction,
     bilateral_normal_smoothing,
     manhattan_snap_normals,
+    _ui,
 )
 from .config import PreprocessingConfig
 from .file_loader import load_gaussian_cloud
@@ -51,57 +52,38 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
     def preprocess(self, file_path: str) -> str:
         cfg = self.config
 
-        print("=" * 60)
-        print("GAUSSIAN PREPROCESSING PIPELINE")
-        print("=" * 60)
-
         # Load .lcc with opacity + flatness
-        print("\n[1/7] LOADING GAUSSIAN CLOUD (.lcc — ALL LODs)...")
         pcd, opacities, flatness = load_gaussian_cloud(file_path)
         n_raw = len(pcd.points)
-        print(f"INITIAL GAUSSIAN CLOUD HAS {n_raw:,} SPLATS (all LODs combined).")
+        _ui(f"Loaded Gaussian cloud: {n_raw:,} splats (all LODs)")
 
-        # Opacity filter
-        # Low-opacity splats are volumetric filler created by the 3DGS
-        # optimizer to explain semi-transparent regions, view-dependent
-        # reflections, and gaps. They don't represent solid geometry.
-        print(f"\n[2/7] OPACITY FILTERING (threshold={cfg.min_opacity})...")
+        # Opacity filter — strip volumetric/transparent filler.
         opacity_mask = opacities >= cfg.min_opacity
         n_kept = int(opacity_mask.sum())
         n_removed_opacity = n_raw - n_kept
-        print(f"  KEPT: {n_kept:,} / {n_raw:,} splats")
-        print(f"  REMOVED: {n_removed_opacity:,} transparent filler splats")
+        _ui(f"Opacity filter (≥{cfg.min_opacity}): kept {n_kept:,} · "
+            f"removed {n_removed_opacity:,} filler")
 
         keep_idx = np.where(opacity_mask)[0]
         pcd = pcd.select_by_index(keep_idx)
         if flatness is not None:
             flatness = flatness[keep_idx]
 
-        print(f"\n[3/7] CENTERING...")
         pcd = self._center_cloud(pcd)
         v_axis = detect_vertical_axis(np.asarray(pcd.points))
         axis_name = "XYZ"[v_axis]
-        print(f"  Vertical axis detected: {axis_name} (axis {v_axis})")
+        _ui(f"Centered · vertical axis: {axis_name}")
 
-        # Adaptive flatness loop
-        # Replaces the old hardcoded flatness filter + splat-normal fast-path.
-        # Iteratively tightens the flatness threshold and re-estimates PCA
-        # normals until aligned_frac reaches target or point floor is hit.
+        # Adaptive flatness loop iteratively tightens flatness_max and
+        # re-estimates PCA normals until aligned_frac reaches target.
         if flatness is not None:
-            print(f"\n[4/7] ADAPTIVE FLATNESS LOOP "
-                  f"(target {cfg.target_aligned_frac*100:.0f}% aligned, "
-                  f"floor {cfg.min_point_floor:,} points)...")
             pcd = self._adaptive_flatness_loop(pcd, flatness, v_axis)
         else:
-            print(f"\n[4/7] FLATNESS UNAVAILABLE — falling back to fixed "
-                  f"downsample + PCA pipeline...")
+            _ui("Flatness unavailable — running fallback downsample + PCA")
             pcd = self._fallback_pipeline(pcd)
 
-        # Bilateral normal smoothing
+        # Bilateral normal smoothing (optional)
         if cfg.bilateral_smoothing:
-            print(f"\n[5/7] BILATERAL NORMAL SMOOTHING "
-                  f"({cfg.bilateral_iterations} iter, "
-                  f"{cfg.bilateral_angle_deg}° consensus)...")
             radius = cfg.voxel_size * cfg.normal_radius_multiplier
             pcd = bilateral_normal_smoothing(
                 pcd,
@@ -110,35 +92,22 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
                 angle_deg=cfg.bilateral_angle_deg,
                 max_nn=cfg.normal_max_nn,
             )
-            self._report_alignment(pcd, v_axis, label="post-bilateral")
+            self._report_alignment(pcd, v_axis, label="bilateral")
 
-        # Manhattan snap
+        # Manhattan snap (optional)
         if cfg.manhattan_snap:
-            print(f"\n[6/7] MANHATTAN SNAP "
-                  f"(tolerance {cfg.manhattan_tolerance_deg}°)...")
             pcd = manhattan_snap_normals(
                 pcd, v_axis, tolerance_deg=cfg.manhattan_tolerance_deg,
             )
-            self._report_alignment(pcd, v_axis, label="post-manhattan")
+            self._report_alignment(pcd, v_axis, label="manhattan")
 
-        # Save
-        # Orient consistently before save so downstream stages that care
-        # about normal sign have a clean signal.
+        # Orient consistently before save so downstream sign-sensitive
+        # stages get a clean signal.
         pcd.orient_normals_consistent_tangent_plane(k=15)
 
-        print(f"\n[7/7] SAVING OUTPUTS...")
         pcd_path = self._save_outputs(file_path, pcd)
-
-        # ── Summary ──
-        print("\n" + "=" * 60)
-        print("GAUSSIAN PREPROCESSING COMPLETED")
-        print("=" * 60)
-        print(f"  Raw splats:             {n_raw:,}")
-        print(f"  After opacity filter:   {n_kept:,}  "
-              f"(removed {n_removed_opacity:,} filler)")
-        print(f"  Final points:           {len(pcd.points):,}")
-        print(f"  Output: {pcd_path}")
-
+        _ui(f"Final: {len(pcd.points):,} points "
+            f"(kept {100 * len(pcd.points) / max(n_raw, 1):.1f}% of raw)")
         return pcd_path
 
 
@@ -172,8 +141,6 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             n_final = len(pcd_iter.points)
 
             if n_final == 0:
-                print(f"  [iter {iteration}] flatness_max={flatness_max:.3f} "
-                      f"→ 0 points remained, skipping")
                 flatness_max -= step
                 continue
 
@@ -181,32 +148,18 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             metrics = compute_aligned_fraction(normals, v_axis)
             aligned_frac = metrics["aligned_frac"]
 
-            print(f"  [iter {iteration}] flatness_max={flatness_max:.3f}  "
-                  f"points={n_final:,}  "
-                  f"aligned={aligned_frac*100:.1f}%  "
-                  f"(wall {metrics['n_vertical']/n_final*100:.1f}% / "
-                  f"h-v {metrics['n_horizontal']/n_final*100:.1f}%)")
-
             # Decision tree
             if n_final < floor:
                 if best is not None:
-                    print(f"     Point floor violated ({n_final:,} < {floor:,}) "
-                          f"— reverting to previous best "
-                          f"(flatness_max={best['flatness_max']:.3f}, "
-                          f"{best['aligned_frac']*100:.1f}% aligned).")
                     break
-                else:
-                    print(f"     Point floor violated with no prior best — "
-                          f"accepting as best-effort.")
-                    best = {
-                        "pcd": pcd_iter,
-                        "aligned_frac": aligned_frac,
-                        "flatness_max": flatness_max,
-                        "n_points": n_final,
-                    }
-                    break
+                best = {
+                    "pcd": pcd_iter,
+                    "aligned_frac": aligned_frac,
+                    "flatness_max": flatness_max,
+                    "n_points": n_final,
+                }
+                break
 
-            # Accept this iteration as the new best
             best = {
                 "pcd": pcd_iter,
                 "aligned_frac": aligned_frac,
@@ -215,21 +168,17 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             }
 
             if aligned_frac >= target:
-                print(f"     ✓ Target reached at flatness_max={flatness_max:.3f}")
                 break
 
             flatness_max -= step
 
         if best is None:
-            # Threshold range exhausted without any accepted iteration —
-            # should only happen if cfg is misconfigured.
-            print(f"  WARNING: adaptive loop produced no viable result. "
-                  f"Returning input cloud unchanged.")
+            _ui("Adaptive flatness: no viable result — returning input unchanged")
             return pcd
 
-        print(f"\n  ADAPTIVE LOOP SETTLED: flatness_max={best['flatness_max']:.3f}, "
-              f"points={best['n_points']:,}, "
-              f"aligned={best['aligned_frac']*100:.1f}%")
+        _ui(f"Adaptive flatness: flatness_max={best['flatness_max']:.3f} · "
+            f"{best['n_points']:,} pts · "
+            f"{best['aligned_frac']*100:.1f}% aligned ({iteration} iters)")
         return best["pcd"]
 
     def _run_single_iteration(
@@ -310,6 +259,6 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         if n == 0:
             return
         metrics = compute_aligned_fraction(normals, v_axis)
-        print(f"  [{label}] aligned={metrics['aligned_frac']*100:.1f}%  "
-              f"(wall {metrics['n_vertical']/n*100:.1f}% / "
-              f"h-v {metrics['n_horizontal']/n*100:.1f}%)")
+        _ui(f"After {label}: {metrics['aligned_frac']*100:.1f}% aligned "
+            f"(walls {metrics['n_vertical']/n*100:.1f}% · "
+            f"floor/ceil {metrics['n_horizontal']/n*100:.1f}%)")

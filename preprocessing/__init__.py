@@ -40,12 +40,10 @@ def create_strategy(
         strategy = GaussianPreprocessingStrategy(
             config or PreprocessingConfig.gaussian_defaults()
         )
-        print(f"FORMAT DETECTED: Gaussian Splatting ({ext})")
     elif ext in _LIDAR_FORMATS:
         strategy = LiDARPreprocessingStrategy(
             config or PreprocessingConfig.lidar_defaults()
         )
-        print(f"FORMAT DETECTED: LiDAR ({ext})")
     else:
         supported = sorted(_LIDAR_FORMATS | _GAUSSIAN_FORMATS)
         raise ValueError(

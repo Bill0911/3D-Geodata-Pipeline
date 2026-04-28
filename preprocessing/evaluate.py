@@ -23,6 +23,7 @@ from .base import (
     compute_aligned_fraction,
     VERTICAL_THRESHOLD,
     HORIZONTAL_THRESHOLD,
+    _ui,
 )
 
 
@@ -51,8 +52,6 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
         Used to detect scan type so the correct pass/warn/fail thresholds
         are applied. If omitted, falls back to LiDAR thresholds.
     """
-    print("\n── Normal Quality Evaluation ─────────────────────────────────────")
-
     # Detect scan type from original file extension
     if source_path is not None:
         ext = os.path.splitext(source_path)[1].lower()
@@ -64,23 +63,18 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
         scan_type = "lidar"   # safe fallback
 
     thresholds = _THRESHOLDS[scan_type]
-    print(f"  Scan type: {scan_type.upper()}  "
-          f"(PASS ≥ {thresholds['pass']*100:.0f}%  "
-          f"WARN ≥ {thresholds['warn']*100:.0f}%  "
-          f"FAIL < {thresholds['warn']*100:.0f}%)")
 
     pcd = o3d.io.read_point_cloud(pcd_path)
     points = np.asarray(pcd.points)
     normals = np.asarray(pcd.normals)
 
     if len(normals) == 0 or not pcd.has_normals():
-        print("  [SKIP] No normals found in file — cannot evaluate.")
+        _ui("No normals found — cannot evaluate")
         return {"grade": "SKIP", "aligned_frac": 0.0, "scan_type": scan_type}
 
     # Detect vertical axis
     v_axis = detect_vertical_axis(points)
     axis_name = ["X", "Y", "Z"][v_axis]
-    print(f"  Vertical axis detected: {axis_name} (axis {v_axis})")
 
     #Compute alignment scores (shared with preprocessing.base)
     metrics = compute_aligned_fraction(normals, v_axis)
@@ -112,13 +106,12 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
             f"  → Try increasing consistency_threshold or reducing std_multiplier"
         )
 
-    print(f"  Total points:       {n_total:,}")
-    print(f"  Horizontal (≥{HORIZONTAL_THRESHOLD}): {n_horizontal:,}  "
-          f"({100*n_horizontal/n_total:.1f}%)")
-    print(f"  Vertical   (≤{VERTICAL_THRESHOLD}): {n_vertical:,}  "
-          f"({100*n_vertical/n_total:.1f}%)")
-    print(f"  Aligned total:      {aligned_frac*100:.1f}%")
-    print(f"  RESULT: {grade} — {verdict}")
+    _ui(f"Scan: {scan_type.upper()} · vertical axis: {axis_name}")
+    _ui(f"Walls {100*n_vertical/n_total:.1f}% · "
+        f"floor/ceil {100*n_horizontal/n_total:.1f}% · "
+        f"{aligned_frac*100:.1f}% aligned total")
+    _ui(f"Grade: {grade} (PASS ≥ {thresholds['pass']*100:.0f}% · "
+        f"WARN ≥ {thresholds['warn']*100:.0f}%)")
 
     # Plot only fires on WARN / FAIL
     # A PASS grade means the cloud is good enough to trust blindly — skip the

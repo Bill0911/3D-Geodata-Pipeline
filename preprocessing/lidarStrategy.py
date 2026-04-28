@@ -18,7 +18,7 @@ Pipeline:
     8. Save outputs
 """
 
-from .base import PreprocessingStrategy
+from .base import PreprocessingStrategy, _ui
 from .config import PreprocessingConfig
 from .file_loader import load_point_cloud
 
@@ -30,49 +30,25 @@ class LiDARPreprocessingStrategy(PreprocessingStrategy):
         super().__init__(config or PreprocessingConfig.lidar_defaults())
 
     def preprocess(self, file_path: str) -> str:
-        """
-        Run the LiDAR preprocessing pipeline.
-
-        Returns path to the preprocessed .ply file.
-        """
+        """Run the LiDAR preprocessing pipeline. Returns the .ply path."""
         cfg = self.config
 
-        print("=" * 60)
-        print("LIDAR PREPROCESSING PIPELINE")
-        print("=" * 60)
-
-        print("\n[1/8] LOADING POINT CLOUD...")
         pcd = load_point_cloud(file_path)
         n_raw = len(pcd.points)
-        print(f"INITIAL POINT CLOUD HAS {n_raw:,} POINTS.")
+        _ui(f"Loaded LiDAR cloud: {n_raw:,} raw points")
 
-        print("\n[2/8] CENTERING...")
         pcd = self._center_cloud(pcd)
 
-        print(f"\n[3/8] VOXEL DOWNSAMPLING (voxel_size={cfg.voxel_size})...")
         pcd = pcd.voxel_down_sample(voxel_size=cfg.voxel_size)
-        print(f"  DOWNSAMPLING COMPLETED: {len(pcd.points):,} POINTS REMAINING")
+        _ui(f"Voxel downsample (size={cfg.voxel_size}): "
+            f"{n_raw:,} → {len(pcd.points):,}")
 
-        print(f"\n[4/8] STATISTICAL OUTLIER REMOVAL...")
         pcd = self._statistical_outlier_removal(pcd)
-
-        print(f"\n[5/7] NORMAL ESTIMATION...")
         pcd = self._estimate_normals(pcd)
-
-        print(f"\n[6/7] SURFACE NOISE FILTERING (PARALLELIZED)...")
         pcd = self._normal_consistency_filter(pcd)
-
-        print(f"\n[7/7] RE-ESTIMATING NORMALS ON CLEAN POINT CLOUD...")
         pcd = self._estimate_normals(pcd)
 
-        print("\nSAVING OUTPUTS...")
         pcd_path = self._save_outputs(file_path, pcd)
-
-        print("\n" + "=" * 60)
-        print("LIDAR PREPROCESSING COMPLETED")
-        print("=" * 60)
-        print(f"  Raw points:             {n_raw:,}")
-        print(f"  Final points:           {len(pcd.points):,}")
-        print(f"  Output: {pcd_path}")
-
+        _ui(f"Final: {len(pcd.points):,} points "
+            f"(kept {100 * len(pcd.points) / max(n_raw, 1):.1f}% of raw)")
         return pcd_path

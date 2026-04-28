@@ -40,8 +40,9 @@ if _ROOT not in sys.path:
 import questionary
 from questionary import Style
 
-from preprocessing import run_preprocessing
+from preprocessing import create_strategy, run_preprocessing
 from preprocessing.cli import pick_input_file, pick_preprocessed_file, pick_run_folder
+from preprocessing.density_check import check_cloud_density
 from preprocessing.evaluate import evaluate_normals
 from ransac.run import detect_storeys_only, run_ransac_on_detected
 from ransac.evaluate import evaluate_ransac
@@ -95,19 +96,31 @@ def stage_preprocessing(file_path: str) -> str:
     Loops on FAIL if user chooses to re-run. Returns preprocessed .ply path.
     """
     while True:
-        print("\n" + "=" * 65)
-        print("  STAGE 1/4 — PREPROCESSING")
-        print("=" * 65)
-        preprocessed_path = run_preprocessing(file_path)
-        if preprocessed_path is None:
-            print("\nPreprocessing returned no output — aborting.")
+        reporter.header("Stage 1/4 — Preprocessing")
+        log_dir = os.path.dirname(file_path) or "."
+
+        # Density check runs OUTSIDE the reporter stage because it may
+        # prompt the user (input()) when the cloud is over-dense.
+        strategy = create_strategy(file_path)
+        if not check_cloud_density(file_path, strategy.config):
             sys.exit(1)
 
-        result = evaluate_normals(preprocessed_path, source_path=file_path)
+        # Actual preprocessing — non-interactive, wrapped so the bullets
+        # render under the live spinner just like Stages 2/3/4.
+        with reporter.stage("Preprocessing", log_dir=log_dir):
+            preprocessed_path = strategy.preprocess(file_path)
+
+        if preprocessed_path is None:
+            reporter.error("Preprocessing returned no output — aborting.")
+            sys.exit(1)
+
+        # Normal quality evaluation — also non-interactive (the histogram
+        # plt.show() only fires for WARN/FAIL, after the stage has finalised).
+        with reporter.stage("Normal quality check", log_dir=log_dir):
+            result = evaluate_normals(preprocessed_path, source_path=file_path)
         grade = result["grade"]
 
         if grade == "PASS":
-            print(f"\n  Normal quality: PASS — proceeding to RANSAC.")
             return preprocessed_path
 
         aligned_pct = result["aligned_frac"] * 100
@@ -120,7 +133,7 @@ def stage_preprocessing(file_path: str) -> str:
             ],
         )
         if choice == "proceed":
-            print(f"  Proceeding despite {grade} grade.")
+            reporter.info(f"Proceeding despite {grade} grade.")
             return preprocessed_path
         # else: "rerun" → loop and re-run preprocessing
 
@@ -400,14 +413,11 @@ def stage_region_growing(run_folders: list) -> list:
     Voronoi OFF).  The user can cycle freely between modes until
     satisfied, then accept to move to the next storey.
     """
-    print("\n" + "=" * 65)
-    print("  STAGE 4/4 — REGION GROWING (Room Segmentation)")
-    print("=" * 65)
+    reporter.header("Stage 4/4 — Region Growing")
 
-    for run_folder in run_folders:
+    multi = len(run_folders) > 1
+    for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
-        print(f"\n  Folder:    {run_folder}")
-        print(f"  Base name: {base_name}")
 
         # Start in whichever mode matches the current config default
         default_cfg = SegmentationConfig()
@@ -426,8 +436,10 @@ def stage_region_growing(run_folders: list) -> list:
         while True:
             config = _config_for_mode(mode)
             mode_label = _MODE_LABELS[mode]
-            print(f"\n  Running Region Growing ({mode_label})...")
-            result = run_room_segmentation(run_folder, base_name, config=config)
+            stage_label = (f"Region Growing: Storey {idx} — {mode_label}"
+                           if multi else f"Region Growing — {mode_label}")
+            with reporter.stage(stage_label, log_dir=run_folder):
+                result = run_room_segmentation(run_folder, base_name, config=config)
 
             # Remove the previous temporary viewer file so the next copy
             # is a fresh filename the OS viewer can't cache.
@@ -438,6 +450,7 @@ def stage_region_growing(run_folders: list) -> list:
                     pass
                 viewer_path = None
 
+
             # Copy the room map to a temporary versioned filename so the
             # OS image viewer shows a fresh window per run.
             map_path = result.get("map_path")
@@ -446,7 +459,7 @@ def stage_region_growing(run_folders: list) -> list:
                 stamp = time.strftime("%H%M%S")
                 viewer_path = f"{stem}__preview_{mode}_{stamp}{ext}"
                 shutil.copy2(map_path, viewer_path)
-                print(f"\n  Opening room map: {map_path}")
+                reporter.info(f"Opening room map: {os.path.basename(map_path)}")
                 _open_image(viewer_path)
 
             n_rooms = result["n_rooms"]

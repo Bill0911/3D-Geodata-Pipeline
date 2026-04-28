@@ -17,6 +17,15 @@ from scipy.spatial import cKDTree
 from .config import PreprocessingConfig
 
 
+# Reporter plumbing — lines prefixed with _UI_MARKER are surfaced as rich
+# bullets by pipeline_ui.Reporter; everything else is captured to the log.
+_UI_MARKER = "\x1eUI\x1e"
+
+
+def _ui(msg: str) -> None:
+    print(f"{_UI_MARKER}{msg}", flush=True)
+
+
 #  MODULE-LEVEL NORMAL HELPERS
 #  Shared between preprocessing strategies and evaluate.py so every
 #  subsystem computes alignment the same way.
@@ -199,9 +208,8 @@ def manhattan_snap_normals(
 
     n_v = int(v_mask.sum())
     n_h = int(h_mask.sum())
-    print(f"  Manhattan snap (tol={tolerance_deg}°): "
-          f"{n_v:,} vertical, {n_h:,} horizontal "
-          f"({(n_v + n_h) / len(normals) * 100:.1f}% of points)")
+    _ui(f"Manhattan snap: {n_v:,} vertical · {n_h:,} horizontal "
+        f"({(n_v + n_h) / len(normals) * 100:.1f}% snapped)")
 
     pcd.normals = o3d.utility.Vector3dVector(normals)
     return pcd
@@ -232,7 +240,6 @@ class PreprocessingStrategy(ABC):
         """Translate the point cloud so its center is at the origin."""
         pcd_center = pcd.get_center()
         pcd.translate(-pcd_center)
-        print(f"  NEW CENTER: {pcd.get_center()}")
         return pcd
 
     def _statistical_outlier_removal(
@@ -243,8 +250,8 @@ class PreprocessingStrategy(ABC):
             std_ratio=self.config.std_multiplier,
         )
         outliers = pcd.select_by_index(filtered_idx, invert=True)
-        print(f"  FILTERED: {len(outliers.points):,} OUTLIERS REMOVED")
-        print(f"  REMAINING: {len(filtered_pcd.points):,} POINTS")
+        _ui(f"SOR: removed {len(outliers.points):,} outliers · "
+            f"{len(filtered_pcd.points):,} remaining")
         return filtered_pcd
 
     def _estimate_normals(
@@ -252,10 +259,6 @@ class PreprocessingStrategy(ABC):
     ) -> o3d.geometry.PointCloud:
         radius = self.config.voxel_size * self.config.normal_radius_multiplier
         max_nn = self.config.normal_max_nn
-
-        print(f"  Search radius: {radius:.4f} "
-              f"(voxel × {self.config.normal_radius_multiplier})")
-        print(f"  Max neighbors: {max_nn}")
 
         pcd.estimate_normals(
             search_param=o3d.geometry.KDTreeSearchParamHybrid(
@@ -266,7 +269,6 @@ class PreprocessingStrategy(ABC):
         )
 
         pcd.orient_normals_consistent_tangent_plane(k=15)
-        print("  Normals estimated and oriented.")
         return pcd
 
     def _normal_consistency_filter(
@@ -287,8 +289,9 @@ class PreprocessingStrategy(ABC):
         normal_consistency = np.zeros(n_points)
 
         batch_size = 50000
-        for i in tqdm(range(0, n_points, batch_size),
-                      desc="Normal Consistency", unit="batch", colour="green"):
+        # tqdm disabled: it fights with the Reporter's Live spinner.  Progress
+        # is summarised via _ui() once the loop completes.
+        for i in range(0, n_points, batch_size):
             end_idx = min(i + batch_size, n_points)
             batch_points = points[i:end_idx]
 
@@ -320,15 +323,13 @@ class PreprocessingStrategy(ABC):
             normal_consistency[i:end_idx] = b_consistency
 
         elapsed = time.time() - start_time
-        print(f"  Finished normal consistency in {elapsed:.2f}s")
 
         valid_mask = normal_consistency >= threshold
         n_removed = np.sum(~valid_mask)
         filtered_pcd = pcd.select_by_index(np.where(valid_mask)[0])
 
-        print(f"  REMOVED: {n_removed:,} POINTS WITH INCONSISTENT NORMALS "
-              f"(threshold={threshold})")
-        print(f"  REMAINING: {len(filtered_pcd.points):,} POINTS")
+        _ui(f"Consistency filter: removed {n_removed:,} inconsistent · "
+            f"{len(filtered_pcd.points):,} remaining ({elapsed:.1f}s)")
 
         return filtered_pcd
 
@@ -343,6 +344,6 @@ class PreprocessingStrategy(ABC):
         pcd_path = os.path.join(output_dir, f"{output_base}_preprocessed.ply")
         o3d.io.write_point_cloud(pcd_path, pcd)
 
-        print(f"  Saved: {pcd_path}")
+        _ui(f"Saved: {os.path.basename(pcd_path)}")
 
         return pcd_path
