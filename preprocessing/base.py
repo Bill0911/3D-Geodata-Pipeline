@@ -84,6 +84,110 @@ def compute_aligned_fraction(
     }
 
 
+def compute_median_nn_spacing(
+    points: np.ndarray,
+    sample_size: int = 50_000,
+    k: int = 2,
+    rng_seed: int = 0,
+) -> float:
+    """Estimate the cloud's characteristic point spacing.
+
+    Computes the median nearest-neighbor distance over a random sample
+    (the full cloud is too expensive for a kd-tree query at scan scale).
+    `k=2` skips the self-match: the second-nearest neighbor IS the
+    nearest distinct point.
+    """
+    n = len(points)
+    if n < 2:
+        return 0.0
+
+    if n > sample_size:
+        rng = np.random.default_rng(rng_seed)
+        idx = rng.choice(n, size=sample_size, replace=False)
+        sample = points[idx]
+    else:
+        sample = points
+
+    tree = cKDTree(points)
+    dists, _ = tree.query(sample, k=k, workers=-1)
+    nn = dists[:, k - 1]  # distance to k-th neighbor (skipping self)
+    return float(np.median(nn))
+
+
+def mad_outlier_mask(
+    points: np.ndarray,
+    k: int = 16,
+    mad_multiplier: float = 3.0,
+) -> np.ndarray:
+    """Return a boolean inlier mask using MAD-thresholded mean k-NN distance.
+
+    For each point, computes the mean distance to its k nearest neighbors,
+    then flags points whose distance exceeds median + mad_multiplier × MAD
+    (one-sided — only sparse outliers get dropped, dense regions are fine).
+    """
+    n = len(points)
+    if n <= k:
+        return np.ones(n, dtype=bool)
+
+    tree = cKDTree(points)
+    dists, _ = tree.query(points, k=k + 1, workers=-1)  # +1 to skip self
+    mean_d = dists[:, 1:].mean(axis=1)
+
+    med = np.median(mean_d)
+    mad = np.median(np.abs(mean_d - med))
+    if mad < 1e-12:
+        return np.ones(n, dtype=bool)
+
+    cutoff = med + mad_multiplier * 1.4826 * mad  # 1.4826 → MAD ≈ σ for Gaussian
+    return mean_d <= cutoff
+
+
+def planarity_scores(
+    points: np.ndarray,
+    radius: float,
+    max_nn: int = 30,
+    batch_size: int = 50_000,
+) -> np.ndarray:
+    """Per-point planarity from local PCA eigenvalues.
+
+    Returns an array of planarity scores in [0, 1]:
+        planarity = (λ2 - λ1) / λ3      (λ1 ≤ λ2 ≤ λ3)
+    Values near 1 → flat surface; near 0 → noisy/edge/volumetric.
+
+    Points with fewer than 4 neighbors get score 0.
+    """
+    n = len(points)
+    if n == 0:
+        return np.zeros(0)
+
+    tree = cKDTree(points)
+    scores = np.zeros(n, dtype=np.float64)
+
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        dists, idxs = tree.query(
+            points[start:end], k=max_nn,
+            distance_upper_bound=radius, workers=-1,
+        )
+        valid = dists != np.inf
+        counts = valid.sum(axis=1)
+
+        for i in range(end - start):
+            c = counts[i]
+            if c < 4:
+                continue
+            nbr = points[idxs[i, :c]]
+            centered = nbr - nbr.mean(axis=0)
+            cov = (centered.T @ centered) / c
+            eigvals = np.linalg.eigvalsh(cov)  # ascending
+            l1, l2, l3 = eigvals[0], eigvals[1], eigvals[2]
+            if l3 < 1e-12:
+                continue
+            scores[start + i] = (l2 - l1) / l3
+
+    return scores
+
+
 def bilateral_normal_smoothing(
     pcd: o3d.geometry.PointCloud,
     radius: float,
@@ -332,6 +436,80 @@ class PreprocessingStrategy(ABC):
             f"{len(filtered_pcd.points):,} remaining ({elapsed:.1f}s)")
 
         return filtered_pcd
+
+    def _adaptive_voxel_downsample(
+        self, pcd: o3d.geometry.PointCloud,
+    ) -> o3d.geometry.PointCloud:
+        """Voxel-downsample using a voxel size derived from cloud density.
+
+        Sets `self.config.voxel_size` to the adaptive value so downstream
+        radius-dependent steps (normals, planarity) stay in scale.
+        """
+        cfg = self.config
+        points = np.asarray(pcd.points)
+        n_in = len(points)
+
+        spacing = compute_median_nn_spacing(points)
+        if spacing <= 0:
+            _ui("Adaptive voxel: spacing=0, falling back to configured voxel_size")
+            voxel = cfg.voxel_size
+        else:
+            voxel = spacing * cfg.voxel_spacing_multiplier
+            cfg.voxel_size = voxel
+            _ui(f"Adaptive voxel: spacing={spacing*1000:.1f}mm · "
+                f"voxel_size={voxel*1000:.1f}mm "
+                f"(× {cfg.voxel_spacing_multiplier})")
+
+        pcd = pcd.voxel_down_sample(voxel_size=voxel)
+        _ui(f"Voxel downsample: {n_in:,} → {len(pcd.points):,}")
+        return pcd
+
+    def _mad_outlier_removal(
+        self, pcd: o3d.geometry.PointCloud,
+    ) -> o3d.geometry.PointCloud:
+        """Drop sparse outliers using MAD-thresholded mean k-NN distance."""
+        cfg = self.config
+        points = np.asarray(pcd.points)
+        mask = mad_outlier_mask(
+            points, k=cfg.nb_neighbors, mad_multiplier=cfg.mad_multiplier,
+        )
+        keep_idx = np.where(mask)[0]
+        n_removed = len(points) - len(keep_idx)
+        filtered = pcd.select_by_index(keep_idx)
+        _ui(f"MAD-SOR (k={cfg.nb_neighbors}, m={cfg.mad_multiplier}): "
+            f"removed {n_removed:,} · {len(filtered.points):,} remaining")
+        return filtered
+
+    def _planarity_filter(
+        self, pcd: o3d.geometry.PointCloud,
+    ) -> o3d.geometry.PointCloud:
+        """Drop the bottom `planarity_quantile` of points by local planarity."""
+        cfg = self.config
+        radius = cfg.voxel_size * cfg.normal_radius_multiplier
+        points = np.asarray(pcd.points)
+
+        start = time.time()
+        scores = planarity_scores(
+            points, radius=radius, max_nn=max(cfg.normal_max_nn, 16),
+        )
+
+        # Quantile cutoff over points that have valid scores. Score=0 means
+        # too few neighbors → always dropped (matches the legacy filter's
+        # sparse-point guard).
+        valid = scores > 0
+        if not valid.any():
+            return pcd
+        cutoff = np.quantile(scores[valid], cfg.planarity_quantile)
+        mask = scores >= cutoff
+
+        keep_idx = np.where(mask)[0]
+        n_removed = len(points) - len(keep_idx)
+        filtered = pcd.select_by_index(keep_idx)
+        elapsed = time.time() - start
+        _ui(f"Planarity filter (q={cfg.planarity_quantile}, "
+            f"cutoff={cutoff:.3f}): removed {n_removed:,} · "
+            f"{len(filtered.points):,} remaining ({elapsed:.1f}s)")
+        return filtered
 
     def _save_outputs(
         self,

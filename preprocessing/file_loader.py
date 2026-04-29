@@ -7,7 +7,7 @@ an in-memory open3d.geometry.PointCloud object.
 Supported formats: 
   .ply         — via Open3D native reader
   .las / .laz  — via laspy (install: pip install laspy[lazrs])
-  .lcc         — XGRIDS Lixel Cyber Color (Gaussian Splatting scans)
+  .lcc         — XGRIDS Lixel Cyber Color (Gaussian Splatting scans) 
                  Reads splat centroids + opacity + SH color from data.bin.
                  Supports LOD selection (0 = full res, higher = faster).
 

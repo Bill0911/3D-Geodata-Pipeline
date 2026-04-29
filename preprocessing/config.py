@@ -12,9 +12,22 @@ class PreprocessingConfig:
     # If set, a coarse pass runs first to tame extreme density peaks
     # before the fine pass at voxel_size. Used by Gaussian strategy.
 
+    # Adaptive voxel sizing — when True, voxel_size is overridden at runtime
+    # to voxel_spacing_multiplier × median nearest-neighbor distance of the
+    # raw cloud. Removes per-scan voxel_size tuning.
+    adaptive_voxel: bool = True
+    voxel_spacing_multiplier: float = 2.5
+
     # ── Outlier removal ──
     nb_neighbors: int = 16
-    std_multiplier: float = 2
+    std_multiplier: float = 2  # legacy Open3D SOR (used by Gaussian only)
+
+    # MAD-based outlier removal — robust replacement for std_multiplier.
+    # A point is dropped when its mean k-NN distance d satisfies
+    # (d - median(d)) / MAD(d) > mad_multiplier. MAD is insensitive to
+    # heavy-tailed outliers, so this generalizes across scan types without
+    # the std_multiplier<1.7 ceiling-stripping cliff.
+    mad_multiplier: float = 3.0
 
     # ── Normal estimation ──
     normal_radius_multiplier: int = 4
@@ -27,7 +40,12 @@ class PreprocessingConfig:
     # LiDAR: 16
     # Gaussian: 30 (more neighbors smooth over thick-band noise)
 
-    consistency_threshold: float = 0.2
+    consistency_threshold: float = 0.2  # legacy normal-agreement filter
+
+    # PCA planarity filter — drops points whose local surface variation
+    # σ = λ_min / (λ1+λ2+λ3) sits in the top quantile (least planar). Data-
+    # driven cutoff, no per-scan tuning. 0.10 = drop bottom 10% planarity.
+    planarity_quantile: float = 0.10
 
     # ── Density pre-check ──
     density_check_enabled: bool = True
@@ -75,13 +93,13 @@ class PreprocessingConfig:
     def lidar_defaults(cls) -> "PreprocessingConfig":
         """Default parameters tuned for LiDAR point clouds (.ply, .las, .laz)."""
         return cls(
-            voxel_size=0.065,
+            voxel_size=0.05,
             coarse_voxel_size=None,
             nb_neighbors=16,
-            std_multiplier=2.0,
+            std_multiplier=2.5,
             normal_radius_multiplier=4,
             normal_max_nn=16,
-            consistency_threshold=0.85,
+            consistency_threshold=0.55,
             density_check_enabled=True,
             max_point_count=30_000_000,
             max_spatial_density=None,
@@ -92,13 +110,13 @@ class PreprocessingConfig:
     def gaussian_defaults(cls) -> "PreprocessingConfig":
         """Default parameters tuned for Gaussian Splatting clouds (.lcc)."""
         return cls(
-            voxel_size=0.058,
+            voxel_size=0.057,
             coarse_voxel_size=0.025,
             nb_neighbors=16,
-            std_multiplier=3.5,
+            std_multiplier=3.3,
             normal_radius_multiplier=6,
             normal_max_nn=30,
-            consistency_threshold=0.78,
+            consistency_threshold=0.76,
             density_check_enabled=True,
             max_point_count=2_000_000,
             max_spatial_density=None,

@@ -10,10 +10,10 @@ because neighbors are genuinely co-planar.
 Pipeline:
     1. Load via file_loader.load_point_cloud()
     2. Center at origin
-    3. Single-pass voxel downsample
-    4. Statistical outlier removal
+    3. Adaptive voxel downsample (voxel = k × median NN spacing)
+    4. MAD-based outlier removal (median + m × MAD on mean k-NN distance)
     5. Estimate normals (radius × 4, max_nn = 16)
-    6. Normal consistency filter (threshold = 0.95)
+    6. PCA planarity filter (drop bottom quantile of (λ2-λ1)/λ3)
     7. Re-estimate normals on clean cloud
     8. Save outputs
 """
@@ -39,13 +39,16 @@ class LiDARPreprocessingStrategy(PreprocessingStrategy):
 
         pcd = self._center_cloud(pcd)
 
-        pcd = pcd.voxel_down_sample(voxel_size=cfg.voxel_size)
-        _ui(f"Voxel downsample (size={cfg.voxel_size}): "
-            f"{n_raw:,} → {len(pcd.points):,}")
+        if cfg.adaptive_voxel:
+            pcd = self._adaptive_voxel_downsample(pcd)
+        else:
+            pcd = pcd.voxel_down_sample(voxel_size=cfg.voxel_size)
+            _ui(f"Voxel downsample (size={cfg.voxel_size}): "
+                f"{n_raw:,} → {len(pcd.points):,}")
 
-        pcd = self._statistical_outlier_removal(pcd)
+        pcd = self._mad_outlier_removal(pcd)
         pcd = self._estimate_normals(pcd)
-        pcd = self._normal_consistency_filter(pcd)
+        pcd = self._planarity_filter(pcd)
         pcd = self._estimate_normals(pcd)
 
         pcd_path = self._save_outputs(file_path, pcd)

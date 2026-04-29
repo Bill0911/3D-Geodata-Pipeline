@@ -323,8 +323,6 @@ class Reporter:
                 self._live = new_live
                 new_live.start()
 
-    # ── internal ────────────────────────────────────────────────────
-
     def _spinner_text(self) -> Text:
         state = self._stage
         if state is None:
