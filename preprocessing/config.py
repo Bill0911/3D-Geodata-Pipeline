@@ -47,6 +47,25 @@ class PreprocessingConfig:
     # driven cutoff, no per-scan tuning. 0.10 = drop bottom 10% planarity.
     planarity_quantile: float = 0.10
 
+    # ── Memory / parallelism ──
+    # Workers for scipy cKDTree.query — each worker holds its own query
+    # buffers, so on RAM-constrained machines lower this. -1 = all cores.
+    kdtree_workers: int = -1
+
+    # Hard cap on post-voxel point count. If the adaptive voxel size leaves
+    # more than this, the voxel is enlarged by (n/target)^(1/3) and the
+    # cloud is re-downsampled. Open3D's orient_normals_consistent_tangent_plane
+    # is the practical RAM bottleneck downstream — it can use 2–4× cloud size,
+    # so 4M is a safe ceiling on a 16 GB box.
+    max_voxel_points: int = 4_000_000
+
+    # Streaming chunked load for .las/.laz — voxel-downsamples each chunk
+    # on the fly so the raw cloud never fully materializes in memory.
+    # Peak RAM stays at ~chunk_size × 24 bytes (XYZ float64) regardless of
+    # input size. No effect on .ply / .lcc.
+    streaming_las_load: bool = True
+    las_chunk_size: int = 2_000_000
+
     # ── Density pre-check ──
     density_check_enabled: bool = True
     # Enable the density warning before preprocessing starts.

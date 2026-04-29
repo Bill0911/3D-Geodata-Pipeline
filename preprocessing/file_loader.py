@@ -102,6 +102,57 @@ def load_las(file_path: str) -> o3d.geometry.PointCloud:
     return pcd
 
 
+def load_las_streaming(
+    file_path: str,
+    voxel_size: float,
+    chunk_size: int = 2_000_000,
+) -> o3d.geometry.PointCloud:
+    """Chunked-read a .las/.laz, voxel-downsampling each chunk on the fly.
+
+    Peak memory is O(chunk_size) instead of O(N). For a 30M-point .laz
+    that's ~50MB peak vs. ~700MB for `laspy.read()` + np.vstack.
+
+    Color is intentionally not loaded — it doubles peak memory and the
+    pipeline doesn't use it after preprocessing.
+    """
+    try:
+        import laspy
+    except ImportError:
+        raise ImportError(
+            "laspy is required for .las/.laz files. "
+            "Install: pip install laspy[lazrs]"
+        )
+
+    accumulated = o3d.geometry.PointCloud()
+    n_total = 0
+
+    with laspy.open(file_path) as reader:
+        header = reader.header
+        n_total_file = header.point_count
+        print(f"  LAS streaming load: {n_total_file:,} points, "
+              f"chunk_size={chunk_size:,}, voxel={voxel_size:.4f}")
+
+        for chunk in reader.chunk_iterator(chunk_size):
+            xyz = np.column_stack([chunk.x, chunk.y, chunk.z]).astype(np.float64)
+            if len(xyz) == 0:
+                continue
+
+            chunk_pcd = o3d.geometry.PointCloud()
+            chunk_pcd.points = o3d.utility.Vector3dVector(xyz)
+            del xyz
+            chunk_pcd = chunk_pcd.voxel_down_sample(voxel_size=voxel_size)
+
+            accumulated += chunk_pcd
+            n_total += len(chunk_pcd.points)
+            del chunk_pcd
+
+    # Final dedupe pass — chunk boundaries can leave duplicate voxels.
+    accumulated = accumulated.voxel_down_sample(voxel_size=voxel_size)
+    print(f"  Streaming downsample: {n_total_file:,} → "
+          f"{len(accumulated.points):,} (chunked at {voxel_size:.4f}m)")
+    return accumulated
+
+
 def _decode_sh_color(sh_bytes: np.ndarray) -> np.ndarray:
     """
     Decode SH DC coefficients (uint8) to RGB colors (float64, 0-1).

@@ -97,7 +97,14 @@
       "Bash(git commit *)",
       "Bash(git push *)",
       "Bash(git *)",
-      "Bash(python -c \"from pipeline_ui import reporter; reporter.banner\\(\\)\")"
+      "Bash(python -c \"from pipeline_ui import reporter; reporter.banner\\(\\)\")",
+      "Bash(/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe *)",
+      "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -c \"import open3d, numpy, sklearn, scipy, skimage; print\\('open3d', open3d.__version__\\); print\\('numpy', numpy.__version__\\); print\\('sklearn', sklearn.__version__\\); print\\('scipy', scipy.__version__\\)\")",
+      "Bash(\"/mnt/c/Users/dober/miniconda3/python.exe\" -c \"import open3d, numpy, sklearn, scipy, skimage; print\\('open3d', open3d.__version__\\); print\\('numpy', numpy.__version__\\); print\\('sklearn', sklearn.__version__\\); print\\('scipy', scipy.__version__\\); print\\('skimage', skimage.__version__\\)\")",
+      "Bash(PIPELINE_DEBUG=1 \"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" _debug_verbose_run.py)",
+      "Bash(/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe -c ' *)",
+      "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" _debug_verbose_run.py)",
+      "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" -c \"import sys; sys.path.insert\\(0, 'ransac'\\); import pipeline; print\\('OK'\\)\")"
     ]
   }
 }
