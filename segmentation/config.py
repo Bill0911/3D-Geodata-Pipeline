@@ -1,0 +1,105 @@
+from dataclasses import dataclass
+
+
+@dataclass
+class SegmentationConfig:
+    """All tunable parameters for the region growing room segmentation."""
+
+    # ── Room filtering ──
+    min_room_area_m2: float = 0.5
+    min_room_width_m: float = 0.5    # discard thin-strip Voronoi artifacts
+
+    # ── Wall barrier morphology ──
+    wall_closing_iters: int = 2
+    wall_erosion_iters: int = 1
+
+    # ── Region labeling connectivity ──
+    connectivity: int = 4
+
+    # ── Structural envelope ──
+    envelope_closing_iters: int = 5
+
+    # ── Floor seed ──
+    floor_seed_dilation: int = 3
+
+    # ── Ceiling-gap detection ──
+    ceiling_gap_enabled: bool = False
+    ceiling_dilation: int = 3
+    exclude_outdoor: bool = True
+
+    # ── Floating wall fragment removal (pre-flood-fill) ──
+    # A wall barrier component is removed if ALL of these are true:
+    #  • SHORT: bounding-box max dimension < wall_min_real_length_m
+    #  • ISOLATED: no other wall within wall_min_connection_radius_m
+    # Real walls are typically either long (room walls are metres long) or
+    # connected to other walls at corners/junctions.  Ghost walls from furniture
+    # or RANSAC noise are short, isolated stubs floating inside a room.
+    wall_floating_removal_enabled: bool = True
+    wall_min_real_length_m: float = 1.5         # <1.5 m AND isolated → artifact
+    wall_min_connection_radius_m: float = 0.3   # other wall closer than this → kept
+
+    # ── Doorway gap sealing (pre-flood-fill) ──
+    doorway_seal_enabled: bool = True
+    doorway_seal_min_m: float = 0.5
+    doorway_seal_max_m: float = 1.4
+    doorway_seal_cos_thresh: float = 0.95
+    doorway_seal_min_room_depth_m: float = 1.0
+    doorway_seal_max_room_depth_m: float = 7.0
+
+    # ── Bottleneck detection ── DISABLED
+    bottleneck_enabled: bool = False
+    bottleneck_min_width_m: float = 0.5
+    bottleneck_max_width_m: float = 2.0
+    bottleneck_wall_search_m: float = 0.3
+    bottleneck_max_aspect_ratio: float = 6.0
+
+    # ── Floor coverage constraint ──
+    floor_coverage_max_dist_m: float = 0.5
+
+    # ── REST wall augmentation ──
+    rest_wall_min_height_coverage: float = 0.8
+
+    # ── Oversized room splitting ── VORONOI DISABLED: unreliable across scan types
+    voronoi_enabled: bool = False
+    oversized_room_m2: float = 50.0
+    voronoi_max_erosion: int = 15
+
+    # ── Wall barrier mode ──
+    wall_barrier_mode: str = "morphological"
+
+    # ── RANSAC line barrier parameters ──
+    wall_reassign_max_dist_factor: float = 2.0
+    wall_line_ransac_residual_m: float = 0.03
+    wall_line_min_points: int = 20
+    wall_line_min_length_m: float = 0.3
+    wall_gap_close_max_m: float = 0.5
+    wall_gap_doorway_min_m: float = 0.5
+    wall_gap_doorway_max_m: float = 2.0
+
+    # ── Room splitting mode: WATERSHED ──
+    room_split_mode: str = "watershed"
+
+    # ── Watershed parameters ──
+    # saddle_max = 0.9 m: keep rooms separate through passages up to 1.8 m wide
+    # (covers RANSAC-inflated doorway gaps).  saddle_ratio = 0.55 prevents
+    # merging small rooms whose doorway saddle is proportionally deep.
+    watershed_saddle_max_m: float = 0.9
+    watershed_saddle_ratio: float = 0.55
+    watershed_min_marker_dist_m: float = 0.8
+    watershed_min_room_area_m2: float = 1.5
+
+    # ── 3D saddle wall-density check (next implementation phase) ──
+    # When enabled, each watershed saddle location is validated by querying
+    # wall_points_3d within a cylinder of radius saddle_wall_radius_m and
+    # height [floor+0.3m, floor+2.5m].  If density > saddle_wall_min_density,
+    # the saddle is a doorway (split); otherwise it is open space (merge).
+    # This eliminates the saddle threshold ambiguity between doorways and L-bends.
+    saddle_wall_check_enabled: bool = True    # veto watershed merges at RANSAC-gap doorways
+    # The check converts the deepest saddle cell to a 3D world position and
+    # computes its distance to every RANSAC wall plane.  If distance < 2×
+    # ransac_threshold the saddle is ON a wall plane (the wall was detected
+    # but the 2D barrier has a gap) → the merge is a doorway, veto it.
+    # Genuine corridors/L-bends have their saddle in free air → distance is
+    # large → merge is allowed.
+    saddle_wall_height_min_m: float = 0.3   # lower bound of vertical sampling band (m above floor)
+    saddle_wall_height_max_m: float = 2.5   # upper bound of vertical sampling band

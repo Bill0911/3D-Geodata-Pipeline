@@ -6,3 +6,6 @@ scikit-learn
 open3d
 shapely
 laspy[lazrs]
+pytest
+questionary
+rich

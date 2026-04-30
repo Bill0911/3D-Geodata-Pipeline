@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Screen captures / recordings (ShareX etc.)
+ScreenCamera_*.json
+ScreenCapture_*.png
+ScreenRecord_*.mp4
