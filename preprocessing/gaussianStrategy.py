@@ -68,14 +68,6 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         pcd = pcd.select_by_index(keep_idx)
         if flatness is not None:
             flatness = flatness[keep_idx]
-        # Opacity array no longer needed; release before downstream allocations.
-        del opacities, opacity_mask, keep_idx
-
-        # Splat-derived normals are stale after every subset/downsample step
-        # and are recomputed via PCA in the adaptive loop. Strip once here so
-        # the loaded N×3 normal array isn't carried (and copied per iteration
-        # by select_by_index) through the loop.
-        pcd.normals = o3d.utility.Vector3dVector()
 
         pcd = self._center_cloud(pcd)
         v_axis = detect_vertical_axis(np.asarray(pcd.points))
@@ -206,6 +198,10 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         # 1. Flatness filter
         keep_idx = np.where(flatness < flatness_max)[0]
         sub = pcd.select_by_index(keep_idx)
+        # Splat-derived normals no longer relevant after the subset shifts —
+        # strip them so voxel_down_sample doesn't average stale normals into
+        # the downsampled points.
+        sub.normals = o3d.utility.Vector3dVector()
 
         # 2. Two-pass voxel downsample
         if cfg.coarse_voxel_size is not None:

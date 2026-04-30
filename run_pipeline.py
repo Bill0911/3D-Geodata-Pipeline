@@ -3,29 +3,34 @@
 
 Usage
 -----
-    python run_pipeline.py
+    python run_pipeline.py                      # auto: bracket defaults, no prompts
+    python run_pipeline.py --tune               # tune: prompt for knobs + all gates on
+    python run_pipeline.py --params params.json # params: load saved knobs, no prompts
 
-A file picker dialog opens automatically — select your raw .lcc / .ply / .las / .laz file.
+Auto mode
+---------
+File picker opens, pipeline runs end-to-end unattended. Voxel size and filter
+params come from the bracket schedule. Quality gates auto-proceed (WARN logged,
+FAIL logged but pipeline continues). Writes _pipeline_params.json on completion.
 
-Flow
-----
-1. Preprocessing runs on the raw cloud.
-2. Normal Quality Evaluator grades the preprocessed output.
-   - FAIL: user is prompted to re-run or proceed.
-   - PASS / WARN: automatically proceeds.
-3. Storey detection runs on the preprocessed cloud.
-   - If multiple storeys detected, user is asked whether the split looks wrong.
-4. RANSAC runs on the (possibly corrected) storeys.
-5. RANSAC Health Check grades the segmentation output.
-   - FAIL / WARN: user is prompted to proceed or stop for manual inspection.
-   - PASS: automatically proceeds to clustering.
-6. DBSCAN Clustering runs on each run folder (no copy-paste needed).
-7. Region Growing runs on each run folder (room segmentation + area calculation).
+Tune mode
+---------
+Same flow but every key knob is surfaced as a prompt before Stage 1, and all
+quality gates stay active (normal quality histogram, storey confirmation, RANSAC
+health, Voronoi toggle). Writes _pipeline_params.json so the sweet-spot values
+can be reused.
 
-At any prompt, typing 'q' / selecting "Quit" aborts the entire pipeline.
+Params mode
+-----------
+Loads a _pipeline_params.json from a previous tune run. Uses those exact values,
+no prompts, no gates — fully deterministic replay.
+
+At any interactive prompt, typing 'q' / selecting "Quit" aborts the pipeline.
 """
 
+import argparse
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -42,6 +47,7 @@ from questionary import Style
 
 from preprocessing import create_strategy, run_preprocessing
 from preprocessing.cli import pick_input_file, pick_preprocessed_file, pick_run_folder
+from preprocessing.config import PreprocessingConfig
 from preprocessing.density_check import check_cloud_density
 from preprocessing.evaluate import evaluate_normals
 from ransac.run import detect_storeys_only, run_ransac_on_detected
@@ -52,9 +58,8 @@ from segmentation.config import SegmentationConfig
 from pipeline_ui import reporter
 
 
-# Brand-styled questionary prompts: teal `»` pointer + highlighted choice.
-# `blink` is the closest prompt_toolkit gets to animation (real color cycling
-# would need a background thread, which questionary's blocking loop forbids).
+# ── Brand style ──────────────────────────────────────────────────────────────
+
 BRAND_STYLE = Style([
     ("pointer",     "fg:#00E5CC bold blink"),
     ("highlighted", "fg:#00E5CC bold"),
@@ -63,14 +68,41 @@ BRAND_STYLE = Style([
 ])
 
 
-def prompt_choice(question: str, choices: list) -> str:
-    """
-    Show an interactive arrow-key selection prompt.
+# ── Param save / load ─────────────────────────────────────────────────────────
 
-    `choices` is a list of (label, value) tuples. The selected value is
-    returned. If the user picks "quit", the pipeline aborts immediately.
-    A KeyboardInterrupt (Ctrl+C) also aborts cleanly.
-    """
+_PARAM_KEYS = [
+    "voxel_size", "mad_multiplier", "planarity_quantile",
+    "kdtree_workers", "max_voxel_points", "region_growing_mode",
+]
+
+def _save_params(run_folders: list, params: dict):
+    """Write _pipeline_params.json next to the first run folder."""
+    if not run_folders:
+        return
+    out_dir = os.path.dirname(run_folders[0])
+    path = os.path.join(out_dir, "_pipeline_params.json")
+    with open(path, "w") as f:
+        json.dump(params, f, indent=2)
+    reporter.info(f"Params saved → {path}")
+
+
+def _load_params(path: str) -> dict:
+    """Load params from a JSON file. Raises if file not found or invalid."""
+    if not os.path.isfile(path):
+        print(f"\n  ERROR: params file not found: {path}")
+        sys.exit(1)
+    with open(path) as f:
+        data = json.load(f)
+    unknown = set(data) - set(_PARAM_KEYS)
+    if unknown:
+        print(f"  WARNING: unknown param keys ignored: {unknown}")
+    return {k: data[k] for k in _PARAM_KEYS if k in data}
+
+
+# ── Interactive helpers ───────────────────────────────────────────────────────
+
+def prompt_choice(question: str, choices: list) -> str:
+    """Arrow-key selection prompt. Returns chosen value; quits on 'quit'."""
     labels = [label for label, _ in choices]
     try:
         answer = questionary.select(
@@ -90,23 +122,79 @@ def prompt_choice(question: str, choices: list) -> str:
     return value
 
 
-def stage_preprocessing(file_path: str) -> str:
+def _ask_float(label: str, default: float, lo: float, hi: float) -> float:
+    """Prompt for a float override in tune mode. Enter = keep default."""
+    while True:
+        raw = questionary.text(
+            f"{label} [{default}]  (range {lo}–{hi}, Enter to keep):",
+            default="",
+            style=BRAND_STYLE,
+        ).ask()
+        if raw is None:
+            sys.exit(0)
+        raw = raw.strip()
+        if raw == "":
+            return default
+        try:
+            v = float(raw)
+            if lo <= v <= hi:
+                return v
+            print(f"    Must be between {lo} and {hi}.")
+        except ValueError:
+            print("    Enter a number.")
+
+
+def prompt_tune_preprocessing(cfg: PreprocessingConfig, n_raw: int) -> dict:
+    """Surface key preprocessing knobs in tune mode. Returns param dict."""
+    from preprocessing.base import voxel_size_for_point_count
+
+    bracket_voxel = voxel_size_for_point_count(n_raw)
+    reporter.info(
+        f"Bracket default for {n_raw:,} pts → voxel={bracket_voxel*1000:.1f}mm. "
+        f"Override below or press Enter to accept."
+    )
+
+    voxel  = _ask_float("Voxel size (m)",         bracket_voxel, 0.010, 0.200)
+    mad    = _ask_float("MAD multiplier",          cfg.mad_multiplier, 1.0, 6.0)
+    planar = _ask_float("Planarity quantile",      cfg.planarity_quantile, 0.01, 0.40)
+
+    return {"voxel_size": voxel, "mad_multiplier": mad,
+            "planarity_quantile": planar}
+
+
+# ── Stages ────────────────────────────────────────────────────────────────────
+
+def stage_preprocessing(file_path: str, interactive: bool,
+                        overrides: dict = None) -> str:
     """
     Run preprocessing + normal quality gate.
-    Loops on FAIL if user chooses to re-run. Returns preprocessed .ply path.
+    Loops on FAIL only in interactive mode. Returns preprocessed .ply path.
     """
+    overrides = overrides or {}
+
     while True:
         reporter.header("Stage 1/4 — Preprocessing")
         log_dir = os.path.dirname(file_path) or "."
 
-        # Density check runs OUTSIDE the reporter stage because it may
-        # prompt the user (input()) when the cloud is over-dense.
         strategy = create_strategy(file_path)
-        if not check_cloud_density(file_path, strategy.config):
+        cfg = strategy.config
+
+        # Apply param overrides (from tune prompt or loaded JSON)
+        if "voxel_size" in overrides:
+            cfg.voxel_size   = overrides["voxel_size"]
+            cfg.adaptive_voxel = False          # user-specified: skip bracket
+        if "mad_multiplier" in overrides:
+            cfg.mad_multiplier = overrides["mad_multiplier"]
+        if "planarity_quantile" in overrides:
+            cfg.planarity_quantile = overrides["planarity_quantile"]
+        if "kdtree_workers" in overrides:
+            cfg.kdtree_workers = overrides["kdtree_workers"]
+        if "max_voxel_points" in overrides:
+            cfg.max_voxel_points = overrides["max_voxel_points"]
+
+        if not check_cloud_density(file_path, cfg):
             sys.exit(1)
 
-        # Actual preprocessing — non-interactive, wrapped so the bullets
-        # render under the live spinner just like Stages 2/3/4.
         with reporter.stage("Preprocessing", log_dir=log_dir):
             preprocessed_path = strategy.preprocess(file_path)
 
@@ -114,40 +202,43 @@ def stage_preprocessing(file_path: str) -> str:
             reporter.error("Preprocessing returned no output — aborting.")
             sys.exit(1)
 
-        # Normal quality evaluation — also non-interactive (the histogram
-        # plt.show() only fires for WARN/FAIL, after the stage has finalised).
         with reporter.stage("Normal quality check", log_dir=log_dir):
             result = evaluate_normals(preprocessed_path, source_path=file_path)
         grade = result["grade"]
+        aligned_pct = result["aligned_frac"] * 100
 
         if grade == "PASS":
             return preprocessed_path
 
-        aligned_pct = result["aligned_frac"] * 100
+        if not interactive:
+            reporter.warn(
+                f"Normal quality: {grade} ({aligned_pct:.1f}% aligned) — "
+                f"proceeding automatically (auto mode)."
+            )
+            return preprocessed_path
+
         choice = prompt_choice(
             f"Normal quality: {grade} ({aligned_pct:.1f}% aligned). What next?",
             [
-                ("Re-run preprocessing",          "rerun"),
-                ("Proceed to RANSAC anyway",       "proceed"),
-                ("Quit",                           "quit"),
+                ("Re-run preprocessing",    "rerun"),
+                ("Proceed to RANSAC anyway", "proceed"),
+                ("Quit",                    "quit"),
             ],
         )
         if choice == "proceed":
             reporter.info(f"Proceeding despite {grade} grade.")
             return preprocessed_path
-        # else: "rerun" → loop and re-run preprocessing
+        # else: loop and re-run
 
 
-def stage_ransac(preprocessed_path: str):
+def stage_ransac(preprocessed_path: str, interactive: bool):
     """
-    Run storey detection, confirm with user if multi-storey looks wrong,
-    then run RANSAC on the detected storeys.
+    Run storey detection + RANSAC. Confirms multi-storey split only in
+    interactive mode.
     """
     reporter.header("Stage 2/4 — RANSAC")
 
     force_single = False
-    detection = None
-    # Put the log next to the preprocessed file so it's easy to find.
     log_dir = os.path.dirname(preprocessed_path)
 
     while True:
@@ -166,13 +257,13 @@ def stage_ransac(preprocessed_path: str):
                     f"{len(st['pcd'].points):,} points"
                 )
 
-        if n > 1 and not force_single:
+        if n > 1 and not force_single and interactive:
             choice = prompt_choice(
                 f"Building detected as {n} storeys. Does this look correct?",
                 [
-                    ("Yes, looks correct — proceed",                          "proceed"),
-                    ("No, single-storey was wrongly split — re-run",          "rerun"),
-                    ("Quit",                                                   "quit"),
+                    ("Yes, looks correct — proceed",                 "proceed"),
+                    ("No, single-storey was wrongly split — re-run", "rerun"),
+                    ("Quit",                                          "quit"),
                 ],
             )
             if choice == "rerun":
@@ -186,11 +277,6 @@ def stage_ransac(preprocessed_path: str):
     with reporter.stage("RANSAC plane detection", log_dir=log_dir) as s:
         run_folders = run_ransac_on_detected(detection)
 
-        # Single-storey RANSAC ran in the main process, so its _ui() marker
-        # lines were already surfaced live by the reporter's marker tap.
-        # Multi-storey RANSAC ran in parallel workers whose stdout was
-        # redirected to per-worker log files — replay the markers now,
-        # grouped by storey, so the user sees the same structure.
         if n_storeys > 1:
             from pipeline_ui import _UI_MARKER
             for i, folder in enumerate(run_folders, 1):
@@ -208,17 +294,12 @@ def stage_ransac(preprocessed_path: str):
 
 
 def _infer_base_name(run_folder: str) -> str:
-    """
-    Derive base_name from a run folder by looking for *_floor.ply.
-    Falls back to the grandparent directory name for multi-storey layouts.
-    """
     matches = glob.glob(os.path.join(run_folder, "*_floor.ply"))
     if matches:
         return os.path.basename(matches[0]).replace("_floor.ply", "")
-    # Multi-storey layout: .../BaseName/Storey_1/Run_timestamp → "BaseName_storey_1"
-    parent = os.path.basename(os.path.dirname(run_folder))   # e.g. "Storey_1"
+    parent = os.path.basename(os.path.dirname(run_folder))
     grandparent = os.path.basename(
-        os.path.dirname(os.path.dirname(run_folder))          # e.g. "map_lidar"
+        os.path.dirname(os.path.dirname(run_folder))
     )
     if parent.lower().startswith("storey_"):
         idx = parent.split("_")[-1]
@@ -227,15 +308,6 @@ def _infer_base_name(run_folder: str) -> str:
 
 
 def _resolve_run_folders(picked: str) -> list:
-    """
-    Turn a user-picked directory into a list of run folders ready for
-    Stage 4 (Region Growing).
-
-    Accepts any of:
-      - a run folder itself (contains *_floor.ply) → [picked]
-      - a single-storey scan folder (contains Run_*/..._floor.ply) → latest Run_*
-      - a multi-storey scan folder (contains Storey_*/Run_*/...) → latest Run_* per storey
-    """
     if glob.glob(os.path.join(picked, "*_floor.ply")):
         return [picked]
 
@@ -259,19 +331,10 @@ def _resolve_run_folders(picked: str) -> list:
     sys.exit(1)
 
 
-def stage_clustering(run_folders: list) -> list:
+def stage_clustering(run_folders: list, interactive: bool) -> list:
     """
-    Run RANSAC health check then DBSCAN clustering on each run folder.
-
-    For each folder:
-      - Evaluates RANSAC output quality (point counts, height_range, wall planes).
-      - On PASS: proceeds automatically.
-      - On WARN / FAIL: shows health chart and prompts the user.
-        User can proceed, skip this storey, stop entirely, or quit.
-      - Calls run_clustering(run_folder, base_name, visualize=True).
-
-    Returns the list of run_folders that were successfully clustered.
-    Returns None only if the user chose to stop entirely.
+    RANSAC health check + DBSCAN clustering. In auto/params mode, WARN/FAIL
+    grades are logged but the pipeline proceeds automatically.
     """
     reporter.header("Stage 3/4 — DBSCAN Clustering")
 
@@ -280,50 +343,56 @@ def stage_clustering(run_folders: list) -> list:
 
     for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
-
         result = evaluate_ransac(run_folder, base_name)
         grade = result["grade"]
 
         if grade == "SKIP":
             reporter.warn(f"{base_name}: cannot evaluate — skipping health check")
         elif grade != "PASS":
-            choice = prompt_choice(
-                f"RANSAC health: {grade} ({base_name}). How do you want to proceed?",
-                [
-                    ("Proceed to Clustering",                         "proceed"),
-                    ("Skip this storey — continue with the rest",     "skip"),
-                    ("Stop here — inspect outputs before continuing", "stop"),
-                    ("Quit",                                          "quit"),
-                ],
-            )
-            if choice == "skip":
-                reporter.info(f"Skipping {base_name}")
-                continue
-            if choice == "stop":
-                reporter.warn("Stopping before clustering.")
-                reporter.info(f"Inspect the outputs in: {run_folder}")
-                reporter.info("Then run clustering manually: "
-                              "python segmentation/clustering.py")
-                return None
+            if interactive:
+                choice = prompt_choice(
+                    f"RANSAC health: {grade} ({base_name}). How do you want to proceed?",
+                    [
+                        ("Proceed to Clustering",                         "proceed"),
+                        ("Skip this storey — continue with the rest",     "skip"),
+                        ("Stop here — inspect outputs before continuing", "stop"),
+                        ("Quit",                                          "quit"),
+                    ],
+                )
+                if choice == "skip":
+                    reporter.info(f"Skipping {base_name}")
+                    continue
+                if choice == "stop":
+                    reporter.warn("Stopping before clustering.")
+                    reporter.info(f"Inspect: {run_folder}")
+                    return None
+            else:
+                reporter.warn(
+                    f"RANSAC health: {grade} ({base_name}) — "
+                    f"proceeding automatically (auto/params mode)."
+                )
 
-        stage_label = (f"Clustering: Storey {idx}"
-                       if multi else "Clustering")
+        stage_label = f"Clustering: Storey {idx}" if multi else "Clustering"
         try:
             with reporter.stage(stage_label, log_dir=run_folder):
                 run_clustering(run_folder, base_name, visualize=False)
             passed_folders.append(run_folder)
-            # Open3D windows are blocking — show them *after* the reporter
-            # stage has finalized so the spinner doesn't sit open waiting
-            # for the user to close each window.
-            reporter.info(f"Opening clustering inspection windows for {base_name} "
-                          f"(close each to continue)")
-            try:
-                visualize_clustering_result(run_folder, base_name)
-            except Exception as ve:
-                reporter.warn(f"Could not open visualization: {ve}")
+
+            if interactive:
+                reporter.info(
+                    f"Opening clustering inspection windows for {base_name} "
+                    f"(close each to continue)"
+                )
+                try:
+                    visualize_clustering_result(run_folder, base_name)
+                except Exception as ve:
+                    reporter.warn(f"Could not open visualization: {ve}")
         except Exception as e:
             reporter.error(f"Clustering failed for {base_name}: {e}")
-            if len(run_folders) > 1:
+            if not interactive:
+                reporter.warn("Skipping failed storey (auto/params mode).")
+                continue
+            if multi:
                 choice = prompt_choice(
                     "Clustering failed for this storey. What next?",
                     [
@@ -333,12 +402,9 @@ def stage_clustering(run_folders: list) -> list:
                     ],
                 )
                 if choice == "skip":
-                    print(f"  Skipping {base_name}.")
                     continue
                 return None
-            else:
-                print("  Single-storey pipeline — cannot skip.")
-                return None
+            return None
 
     if not passed_folders:
         print("\n  All storeys were skipped — nothing to proceed with.")
@@ -348,11 +414,8 @@ def stage_clustering(run_folders: list) -> list:
 
 
 def _open_image(path: str):
-    """Open an image file with the OS default viewer (non-blocking)."""
     try:
         if sys.platform == "win32" or "microsoft" in os.uname().release.lower():
-            # Windows or WSL — use Windows start command
-            # Convert WSL paths to Windows paths if needed
             if path.startswith("/mnt/"):
                 drive = path[5]
                 win_path = f"{drive.upper()}:\\{path[7:].replace('/', '\\')}"
@@ -374,14 +437,13 @@ def _open_image(path: str):
 
 
 _MODE_LABELS = {
-    "watershed":     "Watershed",
-    "bottleneck_on": "Bottleneck + Voronoi ON",
+    "watershed":      "Watershed",
+    "bottleneck_on":  "Bottleneck + Voronoi ON",
     "bottleneck_off": "Bottleneck + Voronoi OFF",
 }
 
 
 def _config_for_mode(mode: str) -> SegmentationConfig:
-    """Build a SegmentationConfig for one of the three comparison modes."""
     if mode == "watershed":
         return SegmentationConfig(
             room_split_mode="watershed",
@@ -403,15 +465,11 @@ def _config_for_mode(mode: str) -> SegmentationConfig:
     raise ValueError(f"Unknown mode: {mode}")
 
 
-def stage_region_growing(run_folders: list) -> list:
+def stage_region_growing(run_folders: list, interactive: bool,
+                         default_mode: str = "bottleneck_off") -> list:
     """
-    Run region growing on each run folder with per-storey review.
-
-    After each run the room map PNG is opened in the OS image viewer
-    and the user is prompted with a flat menu of the three meaningful
-    mode configurations (Watershed / Bottleneck+Voronoi ON / Bottleneck+
-    Voronoi OFF).  The user can cycle freely between modes until
-    satisfied, then accept to move to the next storey.
+    Region growing with per-storey review loop in interactive mode.
+    In auto/params mode, runs once with default_mode and moves on.
     """
     reporter.header("Stage 4/4 — Region Growing")
 
@@ -419,7 +477,16 @@ def stage_region_growing(run_folders: list) -> list:
     for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
 
-        # Start in whichever mode matches the current config default
+        if not interactive:
+            config = _config_for_mode(default_mode)
+            mode_label = _MODE_LABELS[default_mode]
+            stage_label = (f"Region Growing: Storey {idx} — {mode_label}"
+                           if multi else f"Region Growing — {mode_label}")
+            with reporter.stage(stage_label, log_dir=run_folder):
+                run_room_segmentation(run_folder, base_name, config=config)
+            continue
+
+        # Tune / interactive path — full review loop
         default_cfg = SegmentationConfig()
         if default_cfg.room_split_mode == "watershed":
             mode = "watershed"
@@ -428,11 +495,7 @@ def stage_region_growing(run_folders: list) -> list:
         else:
             mode = "bottleneck_off"
 
-        # Track the temporary versioned PNG for this storey so we can
-        # delete it before the next re-run (forces viewer refresh) and
-        # again after accepting (leaves only the canonical _room_map.png).
         viewer_path = None
-
         while True:
             config = _config_for_mode(mode)
             mode_label = _MODE_LABELS[mode]
@@ -441,8 +504,6 @@ def stage_region_growing(run_folders: list) -> list:
             with reporter.stage(stage_label, log_dir=run_folder):
                 result = run_room_segmentation(run_folder, base_name, config=config)
 
-            # Remove the previous temporary viewer file so the next copy
-            # is a fresh filename the OS viewer can't cache.
             if viewer_path and os.path.isfile(viewer_path):
                 try:
                     os.remove(viewer_path)
@@ -450,9 +511,6 @@ def stage_region_growing(run_folders: list) -> list:
                     pass
                 viewer_path = None
 
-
-            # Copy the room map to a temporary versioned filename so the
-            # OS image viewer shows a fresh window per run.
             map_path = result.get("map_path")
             if map_path and os.path.isfile(map_path):
                 stem, ext = os.path.splitext(map_path)
@@ -476,25 +534,64 @@ def stage_region_growing(run_folders: list) -> list:
                     ("Quit",                                         "quit"),
                 ],
             )
-
             if choice == "accept":
+                # Remember which mode the user settled on
+                default_mode = mode
                 break
+            mode = choice
 
-            mode = choice  # cycle to chosen mode and loop
-
-        # Cleanup: remove the last temporary preview file so the final
-        # folder contains only the canonical _room_map.png.
         if viewer_path and os.path.isfile(viewer_path):
             try:
                 os.remove(viewer_path)
             except OSError:
                 pass
 
-    return run_folders
+    return run_folders, default_mode
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+def _parse_args():
+    p = argparse.ArgumentParser(
+        prog="run_pipeline.py",
+        description="3D Geodata Pipeline",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Modes:\n"
+            "  (default)        Auto — bracket defaults, no prompts\n"
+            "  --tune           Interactive — prompt knobs + all quality gates\n"
+            "  --params FILE    Replay — load saved params, no prompts\n"
+        ),
+    )
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--tune",   action="store_true",
+                       help="Interactive tuning mode")
+    group.add_argument("--params", metavar="FILE",
+                       help="Load params from a _pipeline_params.json")
+    return p.parse_args()
 
 
 def main():
+    args = _parse_args()
+
+    # Determine mode
+    if args.tune:
+        mode_label = "TUNE"
+        interactive = True
+        overrides = {}
+    elif args.params:
+        mode_label = "PARAMS"
+        interactive = False
+        overrides = _load_params(args.params)
+        reporter.info(f"Loaded params from {args.params}: {overrides}")
+    else:
+        mode_label = "AUTO"
+        interactive = False
+        overrides = {}
+
     reporter.banner()
+    reporter.info(f"Mode: {mode_label}")
+
     entry = prompt_choice(
         "Where would you like to start?",
         [
@@ -511,20 +608,35 @@ def main():
     if entry == "preprocess":
         raw_file_path = pick_input_file()
         print(f"  Input: {raw_file_path}")
-        preprocessed_path = stage_preprocessing(raw_file_path)
-        run_folders = stage_ransac(preprocessed_path)
-        run_folders = stage_clustering(run_folders)
+
+        # In tune mode, count raw points and prompt for knob overrides
+        if interactive:
+            import open3d as o3d
+            import numpy as np
+            tmp = o3d.io.read_point_cloud(raw_file_path)
+            n_raw = len(tmp.points)
+            del tmp
+            cfg_tmp = create_strategy(raw_file_path).config
+            overrides = prompt_tune_preprocessing(cfg_tmp, n_raw)
+
+        preprocessed_path = stage_preprocessing(
+            raw_file_path, interactive=interactive, overrides=overrides,
+        )
+        run_folders = stage_ransac(preprocessed_path, interactive=interactive)
+        run_folders = stage_clustering(run_folders, interactive=interactive)
         if run_folders is None:
             print("\n  Pipeline stopped — no storeys to process.")
             return
+
     elif entry == "ransac":
         preprocessed_path = pick_preprocessed_file()
         print(f"  Preprocessed input: {preprocessed_path}")
-        run_folders = stage_ransac(preprocessed_path)
-        run_folders = stage_clustering(run_folders)
+        run_folders = stage_ransac(preprocessed_path, interactive=interactive)
+        run_folders = stage_clustering(run_folders, interactive=interactive)
         if run_folders is None:
             print("\n  Pipeline stopped — no storeys to process.")
             return
+
     else:  # "region"
         picked = pick_run_folder()
         print(f"  Picked folder: {picked}")
@@ -533,10 +645,24 @@ def main():
         for f in run_folders:
             print(f"    → {f}")
 
-    stage_region_growing(run_folders)
+    default_rg_mode = overrides.get("region_growing_mode", "bottleneck_off")
+    run_folders, final_rg_mode = stage_region_growing(
+        run_folders, interactive=interactive, default_mode=default_rg_mode,
+    )
+
+    # Collect final params and save
+    final_params = {
+        "voxel_size":          overrides.get("voxel_size", None),
+        "mad_multiplier":      overrides.get("mad_multiplier", 3.0),
+        "planarity_quantile":  overrides.get("planarity_quantile", 0.10),
+        "kdtree_workers":      overrides.get("kdtree_workers", -1),
+        "max_voxel_points":    overrides.get("max_voxel_points", 4_000_000),
+        "region_growing_mode": final_rg_mode,
+    }
+    _save_params(run_folders, final_params)
 
     print("\n" + "=" * 65)
-    print("  PIPELINE COMPLETE")
+    print(f"  PIPELINE COMPLETE  [{mode_label}]")
     print("=" * 65)
     if raw_file_path is not None:
         print(f"  Input:         {raw_file_path}")
@@ -545,6 +671,9 @@ def main():
     print(f"  Run folders:")
     for folder in run_folders:
         print(f"    → {folder}")
+    if final_params.get("voxel_size"):
+        print(f"  Voxel used:    {final_params['voxel_size']*1000:.1f}mm")
+    print(f"  Region mode:   {final_params['region_growing_mode']}")
 
 
 if __name__ == "__main__":

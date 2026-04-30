@@ -82,6 +82,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
     n_horizontal = metrics["n_horizontal"]
     n_vertical = metrics["n_vertical"]
     n_total = metrics["n_total"]
+    alignment = np.abs(normals[:, v_axis])
 
     # ── Pass / Warn / Fail
     if aligned_frac >= thresholds["pass"]:
@@ -122,10 +123,7 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
             "scan_type": scan_type,
         }
 
-    # Plot — only allocate the per-point alignment array now that we know
-    # we'll actually render the histogram (PASS exits earlier).
-    alignment = np.abs(normals[:, v_axis])
-
+    # Plot
     fig, ax = plt.subplots(figsize=(9, 5))
     fig.patch.set_facecolor("#1e1e1e")
     ax.set_facecolor("#2b2b2b")
