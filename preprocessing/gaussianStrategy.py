@@ -82,6 +82,13 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             _ui("Flatness unavailable — running fallback downsample + PCA")
             pcd = self._fallback_pipeline(pcd)
 
+        # Normal consistency filter — drops splats whose normals disagree
+        # with their neighborhood. Applied *before* bilateral smoothing so
+        # genuinely incoherent points are removed rather than averaged into
+        # the consensus (which would smooth bad normals into looking valid).
+        pcd = self._normal_consistency_filter(pcd)
+        self._report_alignment(pcd, v_axis, label="consistency")
+
         # Bilateral normal smoothing (optional)
         if cfg.bilateral_smoothing:
             radius = cfg.voxel_size * cfg.normal_radius_multiplier
@@ -148,24 +155,27 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
             metrics = compute_aligned_fraction(normals, v_axis)
             aligned_frac = metrics["aligned_frac"]
 
-            # Decision tree
-            if n_final < floor:
-                if best is not None:
-                    break
-                best = {
-                    "pcd": pcd_iter,
-                    "aligned_frac": aligned_frac,
-                    "flatness_max": flatness_max,
-                    "n_points": n_final,
-                }
-                break
-
-            best = {
+            candidate = {
                 "pcd": pcd_iter,
                 "aligned_frac": aligned_frac,
                 "flatness_max": flatness_max,
                 "n_points": n_final,
             }
+
+            if n_final < floor:
+                # Point floor violated — fall back to the best prior result;
+                # accept the under-floor candidate only if nothing better exists.
+                if best is None:
+                    best = candidate
+                break
+
+            # Track the highest aligned_frac across all viable iterations
+            # rather than the latest one. Tightening flatness usually helps,
+            # but can occasionally regress (e.g. when the surviving subset
+            # loses a structural surface) — without this, a regressed final
+            # iteration would silently win.
+            if best is None or aligned_frac > best["aligned_frac"]:
+                best = candidate
 
             if aligned_frac >= target:
                 break

@@ -7,7 +7,7 @@ from preprocessing import run_preprocessing
 from preprocessing.config import PreprocessingConfig
 from preprocessing.evaluate import evaluate_normals
 
-file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\it_hub\260323_Emit_IT_HUB.lcc"
+file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version.lcc"
 
 
 config = None

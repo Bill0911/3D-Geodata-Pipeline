@@ -255,7 +255,7 @@ class PreprocessingStrategy(ABC):
         return filtered_pcd
 
     def _estimate_normals(
-        self, pcd: o3d.geometry.PointCloud,
+        self, pcd: o3d.geometry.PointCloud, orient: bool = True,
     ) -> o3d.geometry.PointCloud:
         radius = self.config.voxel_size * self.config.normal_radius_multiplier
         max_nn = self.config.normal_max_nn
@@ -268,7 +268,8 @@ class PreprocessingStrategy(ABC):
             fast_normal_computation=True,
         )
 
-        pcd.orient_normals_consistent_tangent_plane(k=15)
+        if orient:
+            pcd.orient_normals_consistent_tangent_plane(k=15)
         return pcd
 
     def _normal_consistency_filter(

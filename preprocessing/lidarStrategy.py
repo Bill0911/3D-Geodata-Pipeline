@@ -44,7 +44,10 @@ class LiDARPreprocessingStrategy(PreprocessingStrategy):
             f"{n_raw:,} → {len(pcd.points):,}")
 
         pcd = self._statistical_outlier_removal(pcd)
-        pcd = self._estimate_normals(pcd)
+        # Skip orientation on the dirty cloud — the consistency filter is
+        # sign-invariant (uses |n·n'|), so the first orient pass is wasted
+        # work and risks locking in a bad sign-propagation on noisy points.
+        pcd = self._estimate_normals(pcd, orient=False)
         pcd = self._normal_consistency_filter(pcd)
         pcd = self._estimate_normals(pcd)
 

@@ -2196,8 +2196,8 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
 
 if __name__ == "__main__":
-    run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\patrimonium\Storey_2\Run_2026-04-20_09-31-25"
-    base_name = "patrimonium_storey_2"
+    run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version\Storey_1\Run_2026-04-30_13-19-09"
+    base_name = "office_bill_clearer_version_storey_1"
 
 
 

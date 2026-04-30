@@ -27,7 +27,7 @@ from pipeline import (process_single_storey, PipelineConfig, RANDOM_SEED,
 
 
 # ── USER CONFIG ──────────────────────────────────────────────────────
-file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\app_unfiltered_cut.las"
+file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version_preprocessed.ply"
 CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
 # ─────────────────────────────────────────────────────────────────────
 
