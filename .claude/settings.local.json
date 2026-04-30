@@ -104,7 +104,8 @@
       "Bash(PIPELINE_DEBUG=1 \"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" _debug_verbose_run.py)",
       "Bash(/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe -c ' *)",
       "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" _debug_verbose_run.py)",
-      "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" -c \"import sys; sys.path.insert\\(0, 'ransac'\\); import pipeline; print\\('OK'\\)\")"
+      "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" -c \"import sys; sys.path.insert\\(0, 'ransac'\\); import pipeline; print\\('OK'\\)\")",
+      "Bash(grep -v \"^$\")"
     ]
   }
 }

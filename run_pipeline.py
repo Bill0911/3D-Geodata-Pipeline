@@ -645,7 +645,7 @@ def main():
         for f in run_folders:
             print(f"    → {f}")
 
-    default_rg_mode = overrides.get("region_growing_mode", "bottleneck_off")
+    default_rg_mode = overrides.get("region_growing_mode", "watershed")
     run_folders, final_rg_mode = stage_region_growing(
         run_folders, interactive=interactive, default_mode=default_rg_mode,
     )

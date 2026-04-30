@@ -1304,6 +1304,6 @@ def visualize_clustering_result(run_folder: str, base_name: str) -> None:
 # ── Standalone entry point ────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version\Storey_1\Run_2026-04-30_13-19-09"
-    _base_name = "office_bill_clearer_version_storey_1"
+    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version\Storey_2\Run_2026-04-30_14-12-14"
+    _base_name = "office_bill_clearer_version_storey_2"
     run_clustering(_run_folder, _base_name, visualize=True)

@@ -9,8 +9,11 @@ from preprocessing.evaluate import evaluate_normals
 
 file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version.lcc"
 
+from preprocessing.config import PreprocessingConfig
 
-config = None
+config = PreprocessingConfig.gaussian_defaults()  # .lcc file → gaussian_defaults
+config.outlier_method = "mad"
+config.mad_multiplier = 3.0 
 
 print(f"Starting preprocessing on: {file_path}")
 preprocessed_path = run_preprocessing(file_path, config=config)
