@@ -11,7 +11,7 @@ file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1
 
 from preprocessing.config import PreprocessingConfig
 
-config = PreprocessingConfig.gaussian_defaults()  # .lcc file → gaussian_defaults
+config = PreprocessingConfig.gaussian_defaults()  
 config.outlier_method = "mad"
 config.mad_multiplier = 3.0 
 

@@ -49,6 +49,37 @@ DOOR_MIN_HEIGHT_RATIO = 0.55
 # Ceiling-hung infrastructure detection
 CEILING_INFRA_MIN_BOTTOM_RATIO = 0.40
 
+# Wall-attached furniture (Filter A): a cluster that reaches the floor and is
+# tall enough to look wall-like is reclaimed as furniture if its top is more
+# than this many metres below the ceiling. Catches counter-backs (~0.9 m tall)
+# and lower/mid cabinets without affecting full-height walls or half-walls
+# whose top sits close to the ceiling.
+FURNITURE_MIN_CEILING_GAP = 0.40
+
+# Wall-attached furniture (Filter B, plane-pair): two RANSAC wall planes that
+# are nearly parallel and offset by a small interior distance are likely a
+# real wall + a furniture surface in front of it (kitchen counter face, full-
+# height cabinet). The shorter-extent plane is reclaimed; the floor-to-ceiling
+# plane is kept. Vertical-extent ratio is the safeguard that protects real
+# parallel walls (corridors, alcoves) — both span similar height, ratio ~1.0.
+FURNITURE_PARALLEL_MIN_OFFSET = 0.05
+FURNITURE_PARALLEL_MAX_OFFSET = 0.70
+FURNITURE_PARALLEL_COS_ALIGN = 0.85
+FURNITURE_PARALLEL_VERT_RATIO = 0.70
+
+# Wall-attached furniture (Filter E, column-based): for each horizontal grid
+# cell of wall points, a real wall column has presence in BOTH the near-floor
+# and near-ceiling bands. A column with points only in the lower band is a
+# counter-back / lower cabinet face; only in the upper band is an upper
+# cabinet face / ceiling soffit. Dilation rescues sparse-coverage cells
+# adjacent to confirmed full-height columns (handles scan gaps).
+FILTER_E_ENABLED = True
+FILTER_E_GRID_RES = 0.10
+FILTER_E_NEAR_BAND_RATIO = 0.20
+FILTER_E_MIN_PTS_PER_CELL = 3
+FILTER_E_DILATION_ITERS = 1
+FILTER_E_MAX_REMOVE_FRACTION = 0.50
+
 # Oversized cluster splitting
 REFINEMENT_EPS_FACTOR = 0.7
 REFINEMENT_MIN_POINTS = 5
@@ -186,16 +217,24 @@ def classify_cluster(points, vertical_axis, height_min, height_max, height_range
     is_thin_slab = thickness < 0.12
     thin_axis_is_horizontal = thin_axis_vertical_component < 0.40
 
+    # Filter C — wall-attached furniture safeguards. Two characteristics
+    # distinguish furniture from real walls in REST:
+    #   • partial-height: top sits well below ceiling (counter-backs, uppers)
+    #   • cabinet-thick: bottom-to-top thickness exceeds typical wall depth
+    gap_to_ceiling = (height_min + height_range) - top
+    is_partial_height = (not reaches_ceiling) and (gap_to_ceiling > FURNITURE_MIN_CEILING_GAP)
+    is_wall_thickness = thickness <= 0.30
+
     if is_planar and is_tall and is_thin_slab and thin_axis_is_horizontal:
         return 'door_or_wall', (f"planar({planarity:.2f}) tall({h_span:.2f}m) "
                                 f"thin({thickness:.3f}m) horiz_normal")
 
-    if is_tall and near_wall_plane and is_planar:
+    if is_tall and near_wall_plane and is_planar and not is_partial_height:
         return 'door_or_wall', (f"tall({h_span:.2f}m) near_wall_plane "
                                 f"planar({planarity:.2f})")
 
     if grounded and reaches_ceiling and h_span > height_range * 0.55:
-        if is_planar or is_thin_slab:
+        if (is_planar or is_thin_slab) and is_wall_thickness:
             return 'door_or_wall', (f"full_height({h_span:.2f}m) grounded+ceiling "
                                     f"planar({planarity:.2f}) thin({thickness:.3f}m)")
 
@@ -628,6 +667,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         n_reclaimed_clusters = 0
         n_doors_removed = 0
         n_ceiling_infra = 0
+        n_partial_height = 0
 
         min_height_span = HEIGHT_RANGE * WALL_RECLAIM_HEIGHT_RATIO
 
@@ -669,6 +709,15 @@ def run_clustering(run_folder, base_name, visualize=True):
                 )
                 is_ceiling_infra = ceiling_only and bottom_above_floor
 
+                # Filter A — partial-height furniture (counter-backs, lower/mid
+                # cabinets). Touches the floor and is tall enough to look
+                # wall-like, but its top sits well below the ceiling.
+                gap_to_ceiling = (HEIGHT_MIN + HEIGHT_RANGE) - cluster_h_max
+                is_partial_height = (
+                    not reaches_ceiling
+                    and gap_to_ceiling > FURNITURE_MIN_CEILING_GAP
+                )
+
                 if is_door_panel:
                     door_removed_indices.extend(cluster_indices.tolist())
                     n_doors_removed += 1
@@ -683,6 +732,13 @@ def run_clustering(run_folder, base_name, visualize=True):
                           f"h={cluster_h_span:.2f}m, bottom={cluster_h_min:.2f}, "
                           f"footprint={footprint:.3f}m² ({hs0:.2f}×{hs1:.2f}m) "
                           f"→ removed as ceiling infrastructure")
+                elif is_partial_height:
+                    reclaim_as_furniture_indices.extend(cluster_indices.tolist())
+                    n_partial_height += 1
+                    _dprint(f"  [PARTIAL] Wall cluster {label}: {len(cluster_pts)} pts, "
+                          f"h={cluster_h_span:.2f}m, top={cluster_h_max:.2f}, "
+                          f"gap_to_ceiling={gap_to_ceiling:.2f}m "
+                          f"→ reclaimed as wall-attached furniture")
                 else:
                     keep_as_wall_indices.extend(cluster_indices.tolist())
             else:
@@ -723,10 +779,195 @@ def run_clustering(run_folder, base_name, visualize=True):
             n_reclaimed = 0
             n_doors_removed = 0
             n_ceiling_infra = 0
+            n_partial_height = 0
         else:
             _dprint(f"  No furniture reclaimed from walls")
+
+        if n_partial_height > 0:
+            print(f"[Filter A] Reclaimed {n_partial_height} partial-height "
+                  f"cluster(s) as wall-attached furniture")
     else:
         _dprint("  Skipping — insufficient wall points")
+
+    # ────────────────────────────────────────────────────────────────────
+    # Filter B — parallel-offset plane reclamation
+    # ────────────────────────────────────────────────────────────────────
+    # Wall-attached furniture (kitchen counter faces, lower/upper cabinet
+    # fronts) is often fitted by RANSAC as its own wall plane parallel to
+    # and offset from the real building wall. DBSCAN-based Phase 0 misses
+    # these when the cluster bridges into the real wall via side panels or
+    # scan noise, so the merged cluster reaches floor and ceiling. Working
+    # at the plane-equation level bypasses DBSCAN entirely.
+    if len(WALL_PLANE_EQUATIONS) >= 2 and len(walls_pcd.points) > 100:
+        _dprint("FILTERING PARALLEL-OFFSET FURNITURE PLANES...")
+
+        surviving_wall_pts = np.asarray(walls_pcd.points)
+        n_planes_b = len(WALL_PLANE_EQUATIONS)
+
+        plane_norms_b = []
+        plane_ds_b = []
+        plane_inliers_b = []
+        plane_extents_b = []
+        for plane_eq in WALL_PLANE_EQUATIONS:
+            n_vec = plane_eq[:3]
+            norm_n = np.linalg.norm(n_vec)
+            if norm_n < 1e-9:
+                plane_norms_b.append(None)
+                plane_ds_b.append(0.0)
+                plane_inliers_b.append(np.zeros(len(surviving_wall_pts), dtype=bool))
+                plane_extents_b.append(0.0)
+                continue
+            n_unit = n_vec / norm_n
+            d_unit = float(plane_eq[3]) / norm_n
+            signed = surviving_wall_pts @ n_unit + d_unit
+            mask = np.abs(signed) < RANSAC_THRESHOLD
+            plane_norms_b.append(n_unit)
+            plane_ds_b.append(d_unit)
+            plane_inliers_b.append(mask)
+            if mask.sum() >= 50:
+                inlier_h = surviving_wall_pts[mask, VERTICAL_AXIS]
+                plane_extents_b.append(float(inlier_h.max() - inlier_h.min()))
+            else:
+                plane_extents_b.append(0.0)
+
+        furniture_plane_idx = set()
+        for i in range(n_planes_b):
+            if plane_norms_b[i] is None or plane_inliers_b[i].sum() < 50:
+                continue
+            for j in range(i + 1, n_planes_b):
+                if plane_norms_b[j] is None or plane_inliers_b[j].sum() < 50:
+                    continue
+                cos_align = abs(float(plane_norms_b[i] @ plane_norms_b[j]))
+                if cos_align < FURNITURE_PARALLEL_COS_ALIGN:
+                    continue
+                centroid_i = surviving_wall_pts[plane_inliers_b[i]].mean(axis=0)
+                offset = abs(float(centroid_i @ plane_norms_b[j] + plane_ds_b[j]))
+                if not (FURNITURE_PARALLEL_MIN_OFFSET < offset
+                        < FURNITURE_PARALLEL_MAX_OFFSET):
+                    continue
+                ext_i = plane_extents_b[i]
+                ext_j = plane_extents_b[j]
+                if ext_i < FURNITURE_PARALLEL_VERT_RATIO * ext_j:
+                    furniture_plane_idx.add(i)
+                    _dprint(f"  [PARALLEL] Plane {i}: "
+                            f"{int(plane_inliers_b[i].sum())} pts, "
+                            f"extent={ext_i:.2f}m, parallel to plane {j} "
+                            f"(extent={ext_j:.2f}m), offset={offset:.2f}m "
+                            f"→ reclaimed as wall-attached furniture")
+                elif ext_j < FURNITURE_PARALLEL_VERT_RATIO * ext_i:
+                    furniture_plane_idx.add(j)
+                    _dprint(f"  [PARALLEL] Plane {j}: "
+                            f"{int(plane_inliers_b[j].sum())} pts, "
+                            f"extent={ext_j:.2f}m, parallel to plane {i} "
+                            f"(extent={ext_i:.2f}m), offset={offset:.2f}m "
+                            f"→ reclaimed as wall-attached furniture")
+
+        if furniture_plane_idx:
+            furniture_mask = np.zeros(len(surviving_wall_pts), dtype=bool)
+            for fi in furniture_plane_idx:
+                furniture_mask |= plane_inliers_b[fi]
+            # A point that's also an inlier of a real wall plane stays as wall
+            for i in range(n_planes_b):
+                if i in furniture_plane_idx or plane_norms_b[i] is None:
+                    continue
+                furniture_mask &= ~plane_inliers_b[i]
+
+            n_parallel_removed = int(furniture_mask.sum())
+            if n_parallel_removed > 0.5 * len(surviving_wall_pts):
+                _dprint(f"  Aborting Filter B — would remove "
+                        f"{n_parallel_removed:,} of {len(surviving_wall_pts):,} "
+                        f"wall points (>50%)")
+            elif n_parallel_removed > 0:
+                furniture_indices = np.where(furniture_mask)[0]
+                keep_indices = np.where(~furniture_mask)[0]
+                reclaimed_cloud = walls_pcd.select_by_index(
+                    furniture_indices.tolist())
+                rest = rest + reclaimed_cloud
+                walls_pcd = walls_pcd.select_by_index(keep_indices.tolist())
+                print(f"[Filter B] Reclaimed {n_parallel_removed:,} pts from "
+                      f"{len(furniture_plane_idx)} parallel-offset plane(s)")
+            else:
+                print("[Filter B] No exclusively-furniture-plane points to reclaim")
+        else:
+            print("[Filter B] No parallel-offset furniture planes detected")
+
+    # ────────────────────────────────────────────────────────────────────
+    # Filter E — column-based partial-height reclamation
+    # ────────────────────────────────────────────────────────────────────
+    # Operates on surviving wall points directly, bypassing DBSCAN and plane
+    # equations. For each horizontal grid cell, a real-wall column has
+    # near-floor AND near-ceiling presence; furniture columns have only one
+    # (counter face / upper cabinet) or neither. Dilating the real-wall mask
+    # by 1 cell rescues sparse-scan columns that belong to real walls.
+    if FILTER_E_ENABLED and len(walls_pcd.points) > 100:
+        wall_pts_e = np.asarray(walls_pcd.points)
+        h_e = wall_pts_e[:, VERTICAL_AXIS]
+        h_min_e = float(np.percentile(h_e, 2))
+        h_max_e = float(np.percentile(h_e, 98))
+        eff_range = h_max_e - h_min_e
+        if eff_range > 0.5:
+            floor_band = h_min_e + eff_range * FILTER_E_NEAR_BAND_RATIO
+            ceil_band = h_max_e - eff_range * FILTER_E_NEAR_BAND_RATIO
+
+            horiz_e = [a for a in range(3) if a != VERTICAL_AXIS]
+            h2d_e = wall_pts_e[:, horiz_e]
+            origin_e = h2d_e.min(axis=0)
+            ci_e = ((h2d_e[:, 0] - origin_e[0]) / FILTER_E_GRID_RES).astype(int)
+            ri_e = ((h2d_e[:, 1] - origin_e[1]) / FILTER_E_GRID_RES).astype(int)
+            cols_e = int(ci_e.max()) + 1
+            rows_e = int(ri_e.max()) + 1
+            cell_e = ri_e * cols_e + ci_e
+            n_cells_e = rows_e * cols_e
+
+            pt_count = np.zeros(n_cells_e, dtype=np.int32)
+            np.add.at(pt_count, cell_e, 1)
+            has_floor_pt = np.zeros(n_cells_e, dtype=bool)
+            has_ceil_pt = np.zeros(n_cells_e, dtype=bool)
+            np.logical_or.at(has_floor_pt, cell_e, h_e <= floor_band)
+            np.logical_or.at(has_ceil_pt, cell_e, h_e >= ceil_band)
+
+            cell_active = pt_count >= FILTER_E_MIN_PTS_PER_CELL
+            real_wall_2d = (cell_active & has_floor_pt & has_ceil_pt).reshape(rows_e, cols_e)
+            if FILTER_E_DILATION_ITERS > 0:
+                struct_8 = ndimage.generate_binary_structure(2, 2)
+                real_wall_2d = ndimage.binary_dilation(
+                    real_wall_2d, struct_8, iterations=FILTER_E_DILATION_ITERS)
+            real_wall_flat = real_wall_2d.reshape(-1)
+            is_furniture_cell = cell_active & ~real_wall_flat
+            per_pt_furniture = is_furniture_cell[cell_e]
+
+            n_e_remove = int(per_pt_furniture.sum())
+            n_active = int(cell_active.sum())
+            n_real_wall = int(real_wall_flat.sum())
+            n_furn_cells = int(is_furniture_cell.sum())
+
+            if n_e_remove > FILTER_E_MAX_REMOVE_FRACTION * len(wall_pts_e):
+                print(f"[Filter E] Aborting — would remove "
+                      f"{n_e_remove:,} of {len(wall_pts_e):,} wall pts "
+                      f"(> {int(FILTER_E_MAX_REMOVE_FRACTION*100)}%)")
+            elif n_e_remove > 0:
+                furn_idx = np.where(per_pt_furniture)[0]
+                keep_idx = np.where(~per_pt_furniture)[0]
+                removed_cloud = walls_pcd.select_by_index(furn_idx.tolist())
+                rest = rest + removed_cloud
+                walls_pcd = walls_pcd.select_by_index(keep_idx.tolist())
+
+                # Diagnostic write
+                removed_path = os.path.join(
+                    run_folder, f"{base_name}_filter_e_removed.ply")
+                o3d.io.write_point_cloud(removed_path, removed_cloud)
+
+                print(f"[Filter E] grid={FILTER_E_GRID_RES}m  "
+                      f"band={FILTER_E_NEAR_BAND_RATIO}  "
+                      f"dil={FILTER_E_DILATION_ITERS}  "
+                      f"active={n_active:,}  realwall={n_real_wall:,}  "
+                      f"furn_cells={n_furn_cells:,}")
+                print(f"[Filter E] Reclaimed {n_e_remove:,} of "
+                      f"{len(wall_pts_e):,} wall pts "
+                      f"({100*n_e_remove/len(wall_pts_e):.1f}%) "
+                      f"-> {removed_path}")
+            else:
+                print("[Filter E] No partial-height wall columns detected")
 
     rest_points = np.asarray(rest.points)
 
@@ -1304,6 +1545,6 @@ def visualize_clustering_result(run_folder: str, base_name: str) -> None:
 # ── Standalone entry point ────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version\Storey_2\Run_2026-04-30_14-12-14"
-    _base_name = "office_bill_clearer_version_storey_2"
+    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\karolinger\karolinger\Run_2026-05-01_10-25-53"
+    _base_name = "karolinger"
     run_clustering(_run_folder, _base_name, visualize=True)
