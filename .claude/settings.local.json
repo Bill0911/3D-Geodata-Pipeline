@@ -109,5 +109,6 @@
       "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -c \"import numpy, open3d; print\\(numpy.__version__, open3d.__version__\\)\")",
       "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -m pip install scipy --quiet)"
     ]
-  }
+  },
+  "prefersReducedMotion": false
 }
