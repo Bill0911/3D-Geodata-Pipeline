@@ -43,12 +43,10 @@ The strategies print their step numbers as they run so log output maps 1:1 to th
 2. **Center** cloud at origin
 3. **Voxel downsample** — single pass at `voxel_size`
 4. **Statistical outlier removal (SOR)** — `nb_neighbors`, `std_multiplier`
-5. **Estimate normals** — PCA with hybrid KD-tree search + `orient_normals_consistent_tangent_plane(k=15)`
+5. **Estimate normals (no orient)** — PCA with hybrid KD-tree search; `orient=False` on this dirty pass. The consistency filter that follows is sign-invariant (`|n·n'|`), so the first orient pass is wasted work and can lock in bad sign-propagation through noisy points.
 6. **Normal consistency filter** — remove points whose normals disagree with neighbors
-7. **Re-estimate normals** on the clean cloud (plus another orient pass)
+7. **Re-estimate normals on clean cloud** with `orient_normals_consistent_tangent_plane(k=15)` — this is the only orient pass in the LiDAR strategy
 8. **Save** `{name}_preprocessed.ply`
-
-(Note: the printed step banner in `lidarStrategy.py` switches between `[x/8]` and `[x/7]` — a cosmetic quirk; the pipeline is the 8 logical steps above.)
 
 ### Gaussian Pipeline — `GaussianPreprocessingStrategy`
 
@@ -56,9 +54,10 @@ The strategies print their step numbers as they run so log output maps 1:1 to th
 2. **Opacity filter** — drop splats with `opacity < min_opacity` (transparent filler)
 3. **Center** cloud at origin + detect vertical axis
 4. **Adaptive flatness loop** — see below. SOR and downsampling live **inside** this loop, not as separate steps.
-5. **Bilateral normal smoothing** (gated by `bilateral_smoothing`, default True)
-6. **Manhattan snap** (gated by `manhattan_snap`, default True — indoor axis-aligned only)
-7. **Orient + Save** — `orient_normals_consistent_tangent_plane(k=15)` is called explicitly just before writing `{name}_preprocessed.ply` so downstream sign-sensitive stages see a clean signal.
+5. **Normal consistency filter** — applied *before* bilateral smoothing so genuinely incoherent points are removed rather than averaged into the consensus (smoothing bad normals into looking valid)
+6. **Bilateral normal smoothing** (gated by `bilateral_smoothing`, default True)
+7. **Manhattan snap** (gated by `manhattan_snap`, default True — indoor axis-aligned only)
+8. **Orient + Save** — `orient_normals_consistent_tangent_plane(k=15)` is called explicitly just before writing `{name}_preprocessed.ply` so downstream sign-sensitive stages see a clean signal.
 
 **If flatness metadata is missing** (older LCC files without the `scale` attribute), step 4 falls back to a fixed pipeline: two-pass voxel downsample → SOR → PCA normals.
 
@@ -82,7 +81,7 @@ All parameters live in `preprocessing/config.py` → `PreprocessingConfig` datac
 | Parameter | LiDAR default | Gaussian default |
 |-----------|--------------|-----------------|
 | `coarse_voxel_size` | None (single pass) | 0.025 |
-| `voxel_size` | 0.04 | 0.055 |
+| `voxel_size` | 0.05 | 0.05 |
 
 Smaller = more points = slower but more detail. For scans with 20M–200M raw points, `voxel_size` must be ≥ 0.05.
 
@@ -91,11 +90,15 @@ Smaller = more points = slower but more detail. For scans with 20M–200M raw po
 | Parameter | LiDAR default | Gaussian default |
 |-----------|--------------|-----------------|
 | `nb_neighbors` | 16 | 16 |
-| `std_multiplier` | 2.5 | 2.0 |
+| `std_multiplier` | 2.5 | 2.5 |
 
 **CRITICAL: Do NOT set `std_multiplier` below 1.7.** Ceilings are sparser than walls/floors and are the first casualty of over-aggressive SOR. Missing/thin ceilings in RANSAC output = SOR was too tight.
 
 Safe empirical tuning range: 1.7–3.0 for LiDAR, 1.8–2.5 for Gaussian.
+
+**Where SOR runs in each strategy:**
+- LiDAR: once, after voxel downsample (step 4 of the LiDAR pipeline above).
+- Gaussian: inside every iteration of the adaptive flatness loop (step 3 of `_run_single_iteration`), and again in the no-flatness fallback. There is no separate post-loop SOR pass.
 
 ### Normal Estimation (`normal_radius_multiplier`, `normal_max_nn`)
 
@@ -110,7 +113,7 @@ Search radius = `voxel_size × normal_radius_multiplier`. Gaussian "thick band" 
 
 | Parameter | LiDAR default | Gaussian default |
 |-----------|--------------|-----------------|
-| `consistency_threshold` | 0.67 | 0.85 |
+| `consistency_threshold` | 0.78 | 0.78 |
 
 Removes points whose normals disagree with their neighbors (mean `|n · n_neighbor|` averaged over valid neighbors). Higher = cleaner cloud. Safe empirical tuning: 0.60–0.90 for LiDAR, 0.75–0.92 for Gaussian. Unlike `std_multiplier`, this targets geometric incoherence — safer for sparse surfaces like ceilings.
 
@@ -257,7 +260,7 @@ WARN does not mean failure — it means RANSAC may need closer attention.
 - **Vertical axis:** `detect_vertical_axis()` in `base.py` — axis with smallest spatial range. Shared by all downstream stages (RANSAC, storey detection, evaluation).
 - **Alignment math:** `compute_aligned_fraction()` in `base.py` — single source of truth for `aligned_frac` across preprocessing and evaluation.
 - **Centering early:** cloud translated to origin before any processing — avoids float-precision issues at far-from-origin coordinates (common in real-world LAS files).
-- **LiDAR normals estimated twice:** once before the consistency filter (to compute it), then again on the clean cloud. Both estimation calls go through `_estimate_normals`, which also invokes `orient_normals_consistent_tangent_plane(k=15)` on each pass.
+- **LiDAR normals estimated twice:** once before the consistency filter (to compute it) with `orient=False`, then again on the clean cloud with `orient=True`. Only the second pass calls `orient_normals_consistent_tangent_plane(k=15)` — the first pass skips orientation because the consistency filter is sign-invariant (`|n·n'|`) and orienting a noisy cloud risks locking in bad sign-propagation.
 - **Gaussian normals estimated per adaptive iteration:** `orient_normals_consistent_tangent_plane(k=15)` is called **once at the end**, just before save — because `|n · v|` used during the loop is sign-invariant, and orientation is expensive.
 - **Inconsistent normal signs** cause RANSAC to split one surface into two. The pre-save orient pass is the guard against that.
 

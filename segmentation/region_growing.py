@@ -780,6 +780,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     from scipy.spatial import cKDTree
 
     if not config.doorway_seal_enabled:
+        _ui("Doorway seal: disabled")
         return np.zeros_like(wall_barrier)
 
     # ── Find wall endpoints ──
@@ -797,6 +798,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     endpoint_mask = wall_barrier & (neighbor_count == 1)
     ep_rows, ep_cols = np.where(endpoint_mask)
     if len(ep_rows) < 2:
+        _ui(f"Doorway seal: {len(ep_rows)} endpoints (need ≥2) — nothing to seal")
         return np.zeros_like(wall_barrier)
 
     ep_coords = np.column_stack([ep_rows, ep_cols]).astype(float)
@@ -819,12 +821,17 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
 
     doorway_barrier = np.zeros((rows, cols), dtype=bool)
     n_sealed = 0
+    n_rej_too_close   = 0   # gap < min_gap
+    n_rej_not_facing  = 0   # endpoint dirs not anti-parallel to gap
+    n_rej_thin_strip  = 0   # perp ray hit wall < min_room_depth on one side
+    n_rej_open_space  = 0   # perp ray exceeded max_room_depth on one side
 
     for i, j in pairs:
         dr = ep_coords[j, 0] - ep_coords[i, 0]
         dc = ep_coords[j, 1] - ep_coords[i, 1]
         dist = np.sqrt(dr * dr + dc * dc)
         if dist < min_gap:
+            n_rej_too_close += 1
             continue
 
         gap_dir = np.array([dr, dc]) / dist
@@ -832,6 +839,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
         dot_j = float(ep_dirs[j] @ gap_dir)   # should be > 0 (wall goes away from i)
 
         if not (dot_i < -cos_thresh and dot_j > cos_thresh):
+            n_rej_not_facing += 1
             continue
 
         # ── Perpendicular room-depth check ──
@@ -856,8 +864,10 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
                                 perp_dr_b, perp_dc_b, wall_barrier, max_search)
 
         if d_a < min_depth or d_b < min_depth:
+            n_rej_thin_strip += 1
             continue   # would create a thin strip on one side
         if d_a > max_depth or d_b > max_depth:
+            n_rej_open_space += 1
             continue   # one side is open space (corridor/hallway)
 
         # Draw barrier line from endpoint i to endpoint j
@@ -872,6 +882,16 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
                 doorway_barrier[rr, cc] = True
         n_sealed += 1
 
+    _ui(
+        f"Doorway seal: {len(ep_rows)} endpoints, {len(pairs)} candidate pairs "
+        f"(gap ≤ {config.doorway_seal_max_m:.2f} m), {n_sealed} sealed"
+    )
+    _ui(
+        f"  Rejections — too_close:{n_rej_too_close} "
+        f"not_facing:{n_rej_not_facing} "
+        f"thin_strip:{n_rej_thin_strip} "
+        f"open_space:{n_rej_open_space}"
+    )
     return doorway_barrier
 
 
@@ -1277,44 +1297,62 @@ def _build_wall_plane_data(plane_data, config):
     return eqs, threshold
 
 
-def _saddle_on_wall_plane(saddle_r, saddle_c, plane_eqs, ransac_threshold,
+def _saddle_on_wall_plane(saddle_rs, saddle_cs, plane_eqs, ransac_threshold,
                           floor_height, vertical_axis, horiz_axes,
-                          origin, grid_res, config):
+                          origin, grid_res, config, return_distance=False):
     """
-    Return True if the 3D world position of the saddle cell lies on (or very
-    close to) any RANSAC-detected wall plane.
+    Return True if any of the supplied boundary cells lies on (or very close
+    to) any RANSAC-detected wall plane in 3D.
 
-    At a doorway with a missing wall barrier, the saddle sits INSIDE the wall
-    plane (the wall was detected by RANSAC, the 2D barrier just has a gap due
-    to incomplete rasterisation).  At a genuine corridor or L-bend the saddle
-    is in free air, far from any wall plane.
+    A doorway cut into a RANSAC-detected wall has its 2D boundary line bounded
+    by door-jamb cells that sit *exactly* on the wall's 3D plane equation.
+    The middle of the doorway gap is in mid-air and far from the plane.  So
+    when scoring a watershed boundary, sample EVERY cell of that boundary and
+    take the minimum distance to any wall plane: a true doorway will have its
+    jamb cells score ~0 m, while a genuine corridor / L-bend has all cells in
+    free air.
 
-    Threshold: 2 × RANSAC fitting tolerance (typically ≈ 0.10 m).
+    Accepts arrays or scalars for ``saddle_rs`` / ``saddle_cs``.
+
+    Threshold: 0.8 × RANSAC fitting tolerance (typically ≈ 0.04 m).
+
+    When ``return_distance=True`` returns ``(is_on_plane, min_distance_m)``
+    instead of just the bool — used for diagnostic logging.
     """
     if plane_eqs is None or len(plane_eqs) == 0:
-        return False
+        return (False, float('inf')) if return_distance else False
 
-    # Saddle cell → 3D world position at 1 m above floor (mid-wall height)
-    h0 = origin[0] + saddle_c * grid_res
-    h1 = origin[1] + saddle_r * grid_res
+    rs = np.atleast_1d(np.asarray(saddle_rs, dtype=float))
+    cs = np.atleast_1d(np.asarray(saddle_cs, dtype=float))
+    if rs.size == 0:
+        return (False, float('inf')) if return_distance else False
 
-    pos = np.zeros(3)
-    pos[horiz_axes[0]] = h0
-    pos[horiz_axes[1]] = h1
-    pos[vertical_axis] = floor_height + config.saddle_wall_height_min_m + \
+    # Cell centres → 3D world positions at mid-wall height
+    h0 = origin[0] + cs * grid_res
+    h1 = origin[1] + rs * grid_res
+    z  = floor_height + config.saddle_wall_height_min_m + \
         (config.saddle_wall_height_max_m - config.saddle_wall_height_min_m) / 2.0
 
-    # Signed distance to plane: |a·x + b·y + c·z + d| / ||n||
+    pos = np.zeros((rs.size, 3))
+    pos[:, horiz_axes[0]] = h0
+    pos[:, horiz_axes[1]] = h1
+    pos[:, vertical_axis] = z
+
+    # Distance from each cell to each plane: (N_cells, N_planes)
     a, b, c, d = plane_eqs[:, 0], plane_eqs[:, 1], plane_eqs[:, 2], plane_eqs[:, 3]
     norms = np.sqrt(a**2 + b**2 + c**2)
     norms = np.where(norms < 1e-9, 1.0, norms)
-    dists = np.abs(a * pos[0] + b * pos[1] + c * pos[2] + d) / norms
+    # |a·x + b·y + c·z + d| / ||n||
+    dists = np.abs(pos @ plane_eqs[:, :3].T + plane_eqs[:, 3]) / norms
 
-    # Use 0.8× threshold: a true RANSAC-gap doorway has saddle ON the plane
-    # (distance ≈ 0), while incidental proximity to the infinite plane extension
-    # of a distant wall gives distances > 1× threshold.  Staying below 1×
-    # avoids false positives from infinite planes extending through room interiors.
-    return float(np.min(dists)) < 0.8 * ransac_threshold
+    # Use 0.8× threshold: a true RANSAC-gap doorway has at least one jamb cell
+    # exactly ON a wall plane (distance ≈ 0), while incidental proximity to the
+    # infinite plane extension of a distant wall gives distances > 1× threshold.
+    # Staying below 1× avoids false positives from infinite planes extending
+    # through room interiors.
+    min_dist = float(np.min(dists))
+    is_on_plane = min_dist < 0.8 * ransac_threshold
+    return (is_on_plane, min_dist) if return_distance else is_on_plane
 
 
 def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
@@ -1341,17 +1379,26 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
     # 2. Find room seeds at local maxima of distance transform
     min_marker_dist_cells = max(3, int(config.watershed_min_marker_dist_m / grid_res))
-    # threshold_abs in metres: ignore peaks in narrow corridors
-    saddle_threshold_m = config.watershed_saddle_max_m
+    # peak_min_depth_m: how far a cell must sit from any wall to qualify as a
+    # room marker.  Independent of saddle_max_m (which controls merge decisions
+    # AFTER seeding) — using a single knob for both conflates "smallest room
+    # we can detect" with "widest passage we still call a doorway".
+    peak_threshold_m = config.watershed_peak_min_depth_m
 
     coords = peak_local_max(
         dist,
         min_distance=min_marker_dist_cells,
-        threshold_abs=saddle_threshold_m,
+        threshold_abs=peak_threshold_m,
         labels=walkable.astype(int),
     )
 
+    _ui(
+        f"Watershed peaks: {len(coords)} "
+        f"(min_dist {config.watershed_min_marker_dist_m:.2f} m, "
+        f"min_depth {peak_threshold_m:.2f} m above wall)"
+    )
     if len(coords) <= 1:
+        _ui("  → ≤1 peak; no splitting performed")
         watershed_barrier = np.zeros_like(walkable, dtype=bool)
         return room_labels, n_regions, watershed_barrier, combined_barrier
 
@@ -1411,7 +1458,25 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     n_merged = 0
 
     origin = grid_info['origin']
-    n_3d_overrides = 0
+    n_3d_overrides   = 0   # Fix A: wall along boundary → veto a proposed merge
+    n_no_wall_merges = 0   # Fix C': no wall along boundary → force a merge
+    n_strict_merges  = 0   # Strict policy: no wall evidence → merge
+    saddle_plane_distances = []   # diagnostics: every saddle's nearest-plane distance
+
+    no_wall_thresh = config.watershed_no_wall_merge_factor * ransac_threshold
+    strict_mode = config.watershed_require_wall_plane_for_split
+
+    # Pre-compute distance from every cell to the nearest wall_barrier cell
+    # (in metres).  Used by strict mode to test whether a watershed boundary
+    # actually runs along a real wall, instead of just passing near an infinite
+    # plane extension.
+    if strict_mode and np.any(wall_barrier):
+        wall_dist_grid = ndimage.distance_transform_edt(~wall_barrier) * grid_res
+        strict_wall_dist_m  = config.watershed_strict_wall_dist_m
+        strict_min_fraction = config.watershed_strict_min_fraction
+    else:
+        wall_dist_grid = None
+        strict_mode = False  # nothing to compare against → fall back to legacy
 
     for (a, b), saddle_depth in sorted_pairs:
         peak_a = peak_depths.get(a, 0)
@@ -1423,30 +1488,54 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
         ratio = saddle_depth / max_peak
 
-        # Geometric decision: deep saddle or high ratio → merge (open connection)
-        would_merge = (saddle_depth > config.watershed_saddle_max_m
-                       or ratio > config.watershed_saddle_ratio)
-
-        if would_merge and config.saddle_wall_check_enabled and plane_eqs is not None:
-            # 3D override using RANSAC wall plane equations.
-            # The deepest boundary cell is the saddle — if it lies ON a
-            # detected wall plane the deep saddle is caused by a RANSAC gap
-            # in the 2D barrier (the wall exists in 3D but the rasterisation
-            # left a hole).  Genuine corridors/L-bends have their saddle in
-            # free air, far from any wall plane.
+        if strict_mode:
+            # Strict policy: a watershed boundary is only kept when it actually
+            # runs along the rasterized wall mask in 2D.  Saddle width and
+            # ratio are ignored — every other boundary collapses.
             bcells = pair_boundary_cells.get((a, b), [])
-            # Use the deepest boundary cell (centre of the gap) for the check
-            saddle_r, saddle_c = max(
-                bcells,
-                key=lambda rc: dist[rc[0], rc[1]],
-                default=(0, 0)
-            )
-            if _saddle_on_wall_plane(saddle_r, saddle_c,
-                                     plane_eqs, ransac_threshold,
-                                     floor_height, vertical_axis, horiz_axes,
-                                     origin, grid_res, config):
-                would_merge = False
-                n_3d_overrides += 1
+            if not bcells:
+                would_merge = True
+            else:
+                bcell_arr = np.asarray(bcells, dtype=int)
+                d_to_wall = wall_dist_grid[bcell_arr[:, 0], bcell_arr[:, 1]]
+                frac_on_wall = float(np.mean(d_to_wall <= strict_wall_dist_m))
+                saddle_plane_distances.append(float(np.min(d_to_wall)))
+                would_merge = frac_on_wall < strict_min_fraction
+                if would_merge:
+                    n_strict_merges += 1
+        else:
+            # Geometric decision: deep saddle or high ratio → merge (open connection)
+            would_merge = (saddle_depth > config.watershed_saddle_max_m
+                           or ratio > config.watershed_saddle_ratio)
+
+            # 3D wall-plane analysis on the full boundary.  Used symmetrically:
+            #   • Fix A   : if a wall plane lies along the boundary, the two
+            #               regions ARE separated by a real wall → never merge.
+            #   • Fix C'  : if NO wall plane lies anywhere along the boundary,
+            #               the boundary is fictional (watershed Voronoi-cut
+            #               through open space) → force-merge regardless of
+            #               the saddle decision.
+            if config.saddle_wall_check_enabled and plane_eqs is not None:
+                bcells = pair_boundary_cells.get((a, b), [])
+                if bcells:
+                    bcell_arr = np.asarray(bcells, dtype=float)
+                    is_on_plane, saddle_dist = _saddle_on_wall_plane(
+                        bcell_arr[:, 0], bcell_arr[:, 1],
+                        plane_eqs, ransac_threshold,
+                        floor_height, vertical_axis, horiz_axes,
+                        origin, grid_res, config, return_distance=True
+                    )
+                    saddle_plane_distances.append(saddle_dist)
+
+                    # Fix A: wall present → veto an in-flight merge
+                    if would_merge and is_on_plane:
+                        would_merge = False
+                        n_3d_overrides += 1
+
+                    # Fix C': no wall anywhere → force a merge
+                    if not would_merge and saddle_dist > no_wall_thresh:
+                        would_merge = True
+                        n_no_wall_merges += 1
 
         if would_merge:
             uf.union(a, b)
@@ -1505,6 +1594,33 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         )
 
     combined_barrier = combined_barrier | watershed_barrier
+    if strict_mode:
+        _ui(
+            f"Watershed merges (strict wall-mask policy, "
+            f"≥{strict_min_fraction:.0%} of boundary within "
+            f"{strict_wall_dist_m:.2f} m of a wall cell): "
+            f"{len(sorted_pairs)} pairs evaluated, "
+            f"{n_merged} merged "
+            f"({n_strict_merges} dropped for lack of wall evidence)"
+        )
+    else:
+        _ui(
+            f"Watershed merges: {len(sorted_pairs)} adjacent pairs evaluated, "
+            f"{n_merged} merged "
+            f"(saddle_max {config.watershed_saddle_max_m:.2f} m, "
+            f"ratio_max {config.watershed_saddle_ratio:.2f}); "
+            f"3D wall veto fired {n_3d_overrides} times, "
+            f"no-wall force-merge fired {n_no_wall_merges} times"
+        )
+    if saddle_plane_distances:
+        spd = np.array(saddle_plane_distances)
+        veto_thresh = 0.8 * ransac_threshold
+        _ui(
+            f"  Saddle-to-nearest-wall-plane distance over {len(spd)} pairs: "
+            f"min={spd.min():.3f} m  median={np.median(spd):.3f} m  "
+            f"max={spd.max():.3f} m  "
+            f"(veto < {veto_thresh:.3f} m, force-merge > {no_wall_thresh:.3f} m)"
+        )
     _ui(f"Watershed: {n_final} rooms found")
     return final_labels, n_final, watershed_barrier, combined_barrier
 

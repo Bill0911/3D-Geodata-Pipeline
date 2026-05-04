@@ -25,9 +25,8 @@ Takes a preprocessed point cloud (with normals) and segments it into **floor**, 
 **Config:** `PipelineConfig` dataclass, also in `ransac/pipeline.py` (NOT in `config.py`; `config.py` belongs to the region-growing / area-measurement stage).
 
 **Runners:**
-- `ransac/run.py` — full pipeline: storey detection + RANSAC per storey (parallel across storeys via `ProcessPoolExecutor`). Public helpers: `detect_storeys_only(ply_path, cfg, force_single)` and `run_ransac_on_detected(detection, cfg)` support "storey-detection-only" and "RANSAC-only" workflows without a separate script.
-
-There is no `run_ransac_only.py` — a stale docstring in `pipeline.py` references it, but the intended use is to set `cfg.force_single_storey = True` or pre-populate `detection['storeys']`.
+- `ransac/run.py` — full pipeline: storey detection + RANSAC per storey (parallel across storeys via `ProcessPoolExecutor`). Public helpers: `detect_storeys_only(ply_path, cfg, force_single)` and `run_ransac_on_detected(detection, cfg)` support "storey-detection-only" and "RANSAC-only" workflows from inside the same module.
+- `ransac/run_ransac_only.py` — standalone fast-iteration runner. Skips storey detection entirely and calls `process_single_storey(pcd, run_folder, base_name, "")` directly. Edit the hardcoded `file_path` at the top, point it at a preprocessed `.ply`, and run. Useful when tuning RANSAC parameters on a single-storey cloud without paying for storey detection each iteration.
 
 ## Adaptive Threshold Computation
 

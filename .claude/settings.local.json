@@ -107,7 +107,21 @@
       "Bash(\"/mnt/c/Users/dober/miniconda3/envs/pointcloud/python.exe\" -c \"import sys; sys.path.insert\\(0, 'ransac'\\); import pipeline; print\\('OK'\\)\")",
       "Bash(grep -v \"^$\")",
       "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -c \"import numpy, open3d; print\\(numpy.__version__, open3d.__version__\\)\")",
-      "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -m pip install scipy --quiet)"
+      "Bash(\"/mnt/c/Users/dober/AppData/Local/Programs/Python/Python313/python.exe\" -m pip install scipy --quiet)",
+      "Bash(gh repo *)",
+      "Bash(sudo apt-get *)",
+      "Bash(pipx --version)",
+      "Bash(pipx ensurepath *)",
+      "Bash(pipx install *)",
+      "Bash(export PATH=\"$HOME/.local/bin:$PATH\")",
+      "Bash(pipx runpip *)",
+      "Bash(pipx run *)",
+      "Bash(notebooklm skill *)",
+      "Bash(notebooklm status *)",
+      "Bash(notebooklm list *)",
+      "Bash(notebooklm create *)",
+      "Bash(notebooklm source *)",
+      "Bash(notebooklm auth *)"
     ]
   },
   "prefersReducedMotion": false
