@@ -28,7 +28,7 @@ from pipeline import (process_single_storey, PipelineConfig, RANDOM_SEED,
 
 # ── USER CONFIG ──────────────────────────────────────────────────────
 file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version_preprocessed.ply"
-CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
+CONFIG = PipelineConfig(random_seed=RANDOM_SEED, layer_stacking_enabled=True)
 # ─────────────────────────────────────────────────────────────────────
 
 
@@ -73,7 +73,7 @@ def detect_storeys_only(ply_path, cfg=None, force_single=False):
         input_dir    : directory containing the input file
         full_filename: original filename
     """
-    cfg = cfg or PipelineConfig(random_seed=RANDOM_SEED)
+    cfg = cfg or CONFIG
 
     input_dir = os.path.dirname(ply_path)
     full_filename = os.path.basename(ply_path)
@@ -109,7 +109,7 @@ def run_ransac_on_detected(detection, cfg=None):
     Run RANSAC on the storeys produced by detect_storeys_only().
     Returns the list of run_folder paths.
     """
-    cfg = cfg or PipelineConfig(random_seed=RANDOM_SEED)
+    cfg = cfg or CONFIG
     np.random.seed(RANDOM_SEED)
 
     pcd           = detection["pcd"]

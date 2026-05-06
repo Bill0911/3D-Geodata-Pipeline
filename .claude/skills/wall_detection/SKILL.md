@@ -184,6 +184,27 @@ Furniture has a horizontal top surface; real walls connect to the ceiling.
 
 Runs only in the post-pipeline section of `process_single_storey`, not inside `extract_walls`.
 
+### 4b. Layer-Stacking Filter — `filter_furniture_by_layer_stacking()` (opt-in)
+Column-completeness test from Fotsing 2024 (BTU Cottbus PhD, ch. 3.2). Complements the cap filter: where the cap filter requires positive horizontal-cap points in REST, this filter requires only the cluster's own vertical-layer pattern, so it survives REST being drained.
+
+- **Disabled by default** via `layer_stacking_enabled = False`. Flip on per-scan and visually compare on/off.
+- Slices the storey range `[height_min, height_min + height_range]` into `layer_stacking_n_layers = 10` horizontal layers
+- Layer L is "occupied" by a cluster if ≥ `layer_stacking_min_layer_points = 3` of the cluster's points fall in that layer (top edge inclusive — points exactly at ceiling go in the last layer)
+- Cluster passes if `layer-presence ratio ≥ layer_stacking_min_presence = 0.75` (≥ 8/10 layers occupied)
+- Failing clusters are flagged as furniture only when:
+  - Present-layer block is **contiguous** (scattered missing → kept; treated as occlusion noise)
+  - Missing layers are at the **TOP** (`first_present == 0`, `last_present < n_layers - 1`) — the cabinet pattern. Bottom-anchored gaps are left to `filter_ceiling_fixtures` (no double-flagging).
+- **Sub-room wall safety, three stages:**
+  - *Short-circuit:* if `cluster_top < height_min + min_storey_height` (1.8 m above floor by default), the cluster cannot be a sub-room wall → flag immediately, no probe. Catches counters, base cabinets, kneewalls.
+  - *Ceiling-exclusion clamp:* the probe's upper search bound is `min(cluster_top + local_ceiling_height_tol, height_min + height_range - 0.20)`. Without this clamp, a cluster whose top is within ~0.5 m of the actual ceiling would have its probe band reach the ceiling itself and pick up the ceiling's horizontal-normal points, falsely exempting the cluster. If clamping leaves no headroom (cluster top within 0.20 m of ceiling), the probe is skipped — at that point the cluster effectively reaches the ceiling and would already have passed `min_presence`.
+  - *Above the threshold and below the clamp:* probe for a HORIZONTAL-normal local ceiling. Inlined (not `find_local_ceiling()`); requires `|n_v| > 0.6` on candidate points — without this, the wall continuing UP behind a tall cabinet masquerades as a local ceiling and the cabinet escapes.
+  - Reuses `local_ceiling_*` config (xy_pad, height_tol, min_points, min_h_spread).
+- Skips clusters with fewer than `layer_stacking_min_cluster_points = 100` points
+
+Runs only in the post-pipeline section, between the cap filter (B) and the ceiling-fixture filter (C). Order rationale: cap filter catches cabinets that left cap-points in REST; layer-stacking catches the residual where REST was drained. Ceiling-fixture filter still owns the bottom-missing case.
+
+**Known limitation (Fotsing p.52):** floor-to-ceiling cabinetry (e.g., built-in pantries that reach the ceiling) defeats this filter — the cabinet's points span all 10 layers. The parallel-furniture filter is the right tool for that case, but only fires when the wall *behind* the cabinet has been independently detected.
+
 ### 5. Ceiling Fixture Filter — `filter_ceiling_fixtures()`
 Removes chandeliers, light rails, ducts, and floating objects.
 
@@ -207,7 +228,8 @@ Runs **twice:** once pre-final-recovery inside `extract_walls`, once in the post
 
 ### Symptom: A cabinet / shelf is classified as a wall
 - **Cause:** Parallel furniture filter didn't fire. *Solution:* Check if there's a larger wall behind it (distance 0.3–0.8 m). The filter requires a taller or wider parallel wall within 1 m. If no such neighbor exists, the filter can't fire.
-- **Cause:** Horizontal cap filter didn't fire. *Solution:* Verify the furniture has horizontal top-surface points in REST (≥ 15 within 0.30 m of top). If REST was aggressively drained, cap detection fails.
+- **Cause:** Horizontal cap filter didn't fire. *Solution:* Verify the furniture has horizontal top-surface points in REST (≥ 15 within 0.30 m of top). If REST was aggressively drained, cap detection fails. Try `layer_stacking_enabled = True` next — it doesn't need REST cap points, only the cluster's own vertical-layer pattern.
+- **Cause:** Layer-stacking filter disabled (default). *Solution:* Enable `layer_stacking_enabled` in `PipelineConfig` and re-run with `PIPELINE_DEBUG=1` to see per-cluster layer-presence logs. Floor-to-ceiling pantries still defeat this filter — needs the wall behind to be detected so the parallel filter can fire.
 - **Cause:** Thickness filter didn't split. *Solution:* Composite must be > 0.25 m thick AND have a clear gap in signed distances. A tightly-packed cabinet+wall may not have a gap.
 - **Cause:** Roughness filter too permissive. *Solution:* Check if `roughness_max` was auto-scaled up (logged in console as "ROUGHNESS_MAX scaled …"). For clean LiDAR data you can override `roughness_max` lower.
 
@@ -215,6 +237,7 @@ Runs **twice:** once pre-final-recovery inside `extract_walls`, once in the post
 - **Cause:** Parallel filter fired on an adjacent-room wall that looks like a parallel surface. *Solution:* Check `max_distance = 1.0` and `min_distance = 0.10`. Adjacent room walls are usually >2 m apart so shouldn't trigger; but narrow corridors can be borderline.
 - **Cause:** Sub-room wall below escape-clause threshold. *Solution:* The escape clause only kicks in when height mode triggers AND `spans[i] ≥ min_storey_height (1.8 m)` AND wall reaches floor. A 1.6 m partition wall won't get the escape.
 - **Cause:** Cap filter fired because wall doesn't reach ceiling. *Solution:* The filter only considers walls that don't reach the ceiling. If a wall should reach the ceiling but doesn't, the issue is upstream (preprocessing or RANSAC thresholds).
+- **Cause:** Layer-stacking filter ate a sub-room wall whose dropped-ceiling probe failed. *Solution:* The filter's probe requires (a) cluster_top ≥ `height_min + min_storey_height` (1.8 m), and (b) ≥ `local_ceiling_min_points = 30` candidate points with VERTICAL normals (|n_v| > 0.6) within `local_ceiling_height_tol = 0.5 m` of cluster top, with horizontal spread ≥ `local_ceiling_min_h_spread = 0.5 m`. If the dropped ceiling has too few points, or its normals are too noisy to read as horizontal, the probe returns None. Either disable `layer_stacking_enabled`, increase `local_ceiling_height_tol`, or lower `local_ceiling_min_points`.
 - **Cause:** Roughness filter borderline case. *Solution:* If a real wall has roughness > 0.045, check preprocessing `consistency_threshold` — noisy normals produce noisy inliers.
 
 ### Symptom: Small partition wall not detected
