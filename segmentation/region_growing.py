@@ -1356,7 +1356,7 @@ def _saddle_on_wall_plane(saddle_rs, saddle_cs, plane_eqs, ransac_threshold,
 
 
 def _walls_extend_along_boundary(bcell_arr, wall_barrier, grid_res,
-                                 ahead_m=0.30):
+                                 ahead_m=0.50):
     """
     Doorway-vs-corridor-cut discriminator based on wall direction relative
     to boundary direction.
@@ -1364,28 +1364,26 @@ def _walls_extend_along_boundary(bcell_arr, wall_barrier, grid_res,
     A real doorway is a *gap in a wall*: the wall's principal axis runs
     PARALLEL to the watershed boundary (the boundary cuts the door opening,
     while the surrounding wall continues outward from each jamb in the same
-    direction as the boundary).
+    direction as the boundary).  Walking N cells outward along the
+    boundary's principal axis from a jamb endpoint lands you back inside
+    the wall — and that wall continues for many cells (its full LENGTH,
+    typically metres).
 
     A fictional cut across a corridor is the opposite: the corridor walls
-    run PERPENDICULAR to the boundary (the boundary cuts the corridor axis,
-    while the corridor walls run lengthwise away from the boundary endpoints).
+    run PERPENDICULAR to the boundary.  Walking outward along the boundary
+    direction does cross a corridor wall right next to the endpoint (cell 1
+    is wall_barrier in BOTH cases — that's why the naive "any wall ahead"
+    test fails), but it crosses through only the wall's THICKNESS (1–4
+    cells after morphological closing) and exits into the next room.
 
-    Test: locate the two extreme endpoints of the boundary along its
-    principal axis; walk a short distance OUTWARD from each endpoint along
-    that same principal axis; check whether wall_barrier exists ahead.
+    Discriminator: count how many of the cells in the ahead window contain
+    wall_barrier.  Doorway → window is *all* wall (wall length ≫ window).
+    Corridor cut → only the first 1–4 cells are wall (wall thickness),
+    after that the next room.
 
-      • Doorway:       wall continues beyond both jambs along boundary axis
-                       → both endpoints have wall ahead → returns True.
-      • Corridor cut:  walls run perpendicular to boundary axis; beyond the
-                       boundary endpoints (in the boundary direction) is
-                       free space (other rooms/outside) → returns False.
-
-    This avoids the unsolvable point-distance ambiguity between a 0.9 m door
-    and a 0.9 m corridor cut: their geometry differs only in wall *direction*,
-    not in wall *distance*.
-
-    Returns True when the boundary looks doorway-like (wall extends along
-    boundary at BOTH endpoints), False otherwise.
+    Returns True when at BOTH endpoints the fraction of cells in the ahead
+    window that are wall_barrier exceeds the corridor wall thickness +
+    margin (≥ 60%).  Returns False otherwise (forces the boundary to merge).
     """
     if bcell_arr is None or len(bcell_arr) < 2:
         return False
@@ -1414,23 +1412,34 @@ def _walls_extend_along_boundary(bcell_arr, wall_barrier, grid_res,
     endpoint_a = pts[a_idx]
     endpoint_b = pts[b_idx]
 
-    n_ahead = max(2, int(round(ahead_m / grid_res)))
+    n_ahead = max(4, int(round(ahead_m / grid_res)))
     rows, cols = wall_barrier.shape
+    # Require >60% of the ahead window to be wall.  At wall_closing_iters=2
+    # the rasterised wall thickness is ~3 cells; with n_ahead=7 cells (0.5 m
+    # at 0.07 m grid) a doorway gives ~7/7=100% (wall is many cells long
+    # past the jamb), a corridor cut gives ~3/7=43% (only the wall thickness
+    # is wall_barrier; cells beyond are inside the next room).
+    min_fraction = 0.60
 
-    def _has_wall_ahead(endpoint, dr, dc):
+    def _wall_fraction_ahead(endpoint, dr, dc):
+        n_wall = 0
+        n_seen = 0
         for k in range(1, n_ahead + 1):
             r = int(round(endpoint[0] + dr * k))
             c = int(round(endpoint[1] + dc * k))
-            if 0 <= r < rows and 0 <= c < cols and wall_barrier[r, c]:
-                return True
-        return False
+            if 0 <= r < rows and 0 <= c < cols:
+                n_seen += 1
+                if wall_barrier[r, c]:
+                    n_wall += 1
+        return (n_wall / n_seen) if n_seen else 0.0
 
     # endpoint_a sits at the negative end of the principal projection,
     # so "outward" from the boundary is along -principal; symmetrically
     # for endpoint_b along +principal.
-    a_ok = _has_wall_ahead(endpoint_a, -principal[0], -principal[1])
-    b_ok = _has_wall_ahead(endpoint_b, +principal[0], +principal[1])
-    return a_ok and b_ok
+    frac_a = _wall_fraction_ahead(endpoint_a, -principal[0], -principal[1])
+    frac_b = _wall_fraction_ahead(endpoint_b, +principal[0], +principal[1])
+    passed = (frac_a >= min_fraction) and (frac_b >= min_fraction)
+    return passed, float(min(frac_a, frac_b))
 
 
 def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
@@ -1575,9 +1584,10 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         f"saddle_max={config.watershed_saddle_max_m:.3f}  "
         f"strict_min_frac={strict_min_fraction if strict_mode else 'n/a'}  "
         f"strict_wall_dist={strict_wall_dist_m if strict_mode else 'n/a'}  "
+        f"wall_ahead={config.watershed_wall_ahead_m:.2f} m  "
         f"strict_mode={strict_mode}\n"
         f"{'pair':<10} {'sad_2D':>7} {'frac_w':>7} {'g1':>4} {'g2':>4} "
-        f"{'sad_xy':<18} {'plane_d':>8} {'g3':>4}  decision"
+        f"{'sad_xy':<18} {'frac_dir':>9} {'g3':>4}  decision"
     )
 
     for (a, b), saddle_depth in sorted_pairs:
@@ -1632,7 +1642,7 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 # Gate 2
                 gate_saddle    = saddle_depth <= config.watershed_saddle_max_m
                 # Gate 3 — wall direction test
-                gate_wall_dir  = _walls_extend_along_boundary(
+                gate_wall_dir, dir_frac = _walls_extend_along_boundary(
                     bcell_arr, wall_barrier, grid_res,
                     ahead_m=config.watershed_wall_ahead_m,
                 )
@@ -1663,14 +1673,18 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 if would_merge:
                     n_strict_merges += 1
 
-                # Trace line — Gate 3 column now reports wall-direction result
+                # Trace line — Gate 3 column now reports wall-direction
+                # fraction (min of both endpoints).  saddle plane distance
+                # kept in trailing column for diagnostic comparison.
                 _gate_log_lines.append(
                     f"({a:>2},{b:>2})    {saddle_depth:>6.3f}  {frac_on_wall:>6.2f}  "
                     f"{'OK' if gate_wall_mask else 'X':>4} "
                     f"{'OK' if gate_saddle else 'X':>4} "
-                    f"({sx_world:>5.2f},{sy_world:>5.2f})  {saddle_plane_dist:>7.3f}  "
+                    f"({sx_world:>5.2f},{sy_world:>5.2f})  "
+                    f"{dir_frac:>8.2f}  "
                     f"{'OK' if gate_wall_dir else 'X':>4}  "
-                    f"{'merge' if would_merge else 'KEEP'}"
+                    f"{'merge' if would_merge else 'KEEP'}  "
+                    f"plane_d={saddle_plane_dist:.3f}"
                 )
         else:
             # Geometric decision: deep saddle or high ratio → merge (open connection)
