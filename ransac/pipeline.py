@@ -93,6 +93,25 @@ def _ui(msg: str) -> None:
     print(f"{_UI_MARKER}{msg}", flush=True)
 
 
+class _StageTimer:
+    """Context-manager that records (stage_name, elapsed_seconds) into the
+    supplied list when the with-block exits.  Used by extract_walls to
+    produce the STAGE_TIME breakdown for performance dashboards (A4)."""
+    def __init__(self, name, sink):
+        self._name = name
+        self._sink = sink
+        self._t0 = None
+
+    def __enter__(self):
+        self._t0 = time.time()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        elapsed = time.time() - (self._t0 if self._t0 is not None else time.time())
+        self._sink.append((self._name, float(elapsed)))
+        return False  # don't suppress exceptions
+
+
 @dataclass
 class PipelineConfig:
     """All pipeline parameters in a single picklable object."""
@@ -197,7 +216,7 @@ class PipelineConfig:
     # the cluster is flagged as furniture. Catches counter-on-wall composites
     # *and* counters with stray points pulled up by clustering noise. Known
     # caveat: a real wall with a low/mid-height window (sill < 1.8 m, lintel
-    # > 1.8 m) has the same signature; if that case appears in your scans,
+    # > 1.8 m) has the same signature; if that case appears in our scans,
     # set this back to False.
     layer_stacking_split_hollow: bool = True
     layer_stacking_hollow_min_block_layers: int = 2
@@ -680,6 +699,8 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
         _dprint(f"    Bin ~{azimuth_deg:>3d}°: {len(bin_indices):,} pts", end="")
 
         walls_in_bin = 0
+        # Performance instrumentation (A5): per-bin timing.
+        t_bin_start = time.time()
 
         for attempt in range(max_planes_per_bin):
             bin_pts = np.asarray(bin_cloud.points)
@@ -792,10 +813,11 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
 
             bin_cloud = outlier_cloud + non_wall_cloud + misaligned_cloud
 
+        bin_elapsed = time.time() - t_bin_start
         if walls_in_bin > 0:
-            _dprint(f" → {walls_in_bin} wall(s)")
+            _dprint(f" → {walls_in_bin} wall(s) [{bin_elapsed:.2f}s]")
         else:
-            _dprint(f" → 0 walls")
+            _dprint(f" → 0 walls [{bin_elapsed:.2f}s]")
 
     # Build remaining from unconsumed points
     remaining_indices = np.where(~consumed)[0]
@@ -813,9 +835,18 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
     """Iteratively recover remaining points that belong to detected walls."""
     remaining_points = np.asarray(remaining.points)
     if len(remaining_points) == 0:
+        # Performance instrumentation (B8): emit even when nothing to do, so
+        # downstream parsers see one summary line per call.
+        _dprint(f"    Iterative recovery: 0 iterations, 0 points reclaimed "
+                f"(remaining was empty)")
         return walls, remaining
 
     plane_threshold = ransac_threshold * 2.0
+    t_start = time.time()
+    n_walls_initial = len(walls)
+    total_recovered = 0
+    walls_touched = set()
+    iter_done = 0
 
     for iteration in range(max_iterations):
         remaining_points = np.asarray(remaining.points)
@@ -869,6 +900,10 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
                     np.where(recovery_mask)[0].tolist())
                 walls[wall_idx] = walls[wall_idx] + recovered_cloud
                 iteration_recovered += n_recovered
+                walls_touched.add(wall_idx)
+
+        iter_done = iteration + 1
+        total_recovered += int(iteration_recovered)
 
         if iteration_recovered == 0:
             break
@@ -881,6 +916,11 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
             remaining = o3d.geometry.PointCloud()
             break
 
+    # Performance instrumentation (B8): one summary per call.
+    _dprint(f"    Iterative recovery: {iter_done} iteration(s), "
+            f"{total_recovered:,} points reclaimed across "
+            f"{len(walls_touched)}/{n_walls_initial} walls "
+            f"in {time.time() - t_start:.2f}s")
     return walls, remaining
 
 
@@ -1746,17 +1786,23 @@ def filter_non_planar_surfaces(walls, wall_plane_models, config):
         thickness = (np.percentile(signed_dists, 97) -
                      np.percentile(signed_dists, 3))
 
+        # Performance instrumentation (C6): emit a single line per wall in a
+        # parser-friendly key=value form so the full roughness distribution
+        # can be charted, not just rejected/borderline outliers.  Verticality
+        # = |plane_normal[VERTICAL_AXIS]| after unit-norm normalisation; near
+        # 0 for clean walls, > 0.1 indicates tilted detection.
+        verticality = abs(wall_plane_models[i][VERTICAL_AXIS]) / norm
         if roughness > max_roughness:
             is_non_planar[i] = True
-            _dprint(f"      Wall {i}: non-planar surface "
-                  f"(roughness={roughness:.3f}m > {max_roughness:.3f}m, "
-                  f"thickness={thickness:.3f}m, {len(pts):,} pts) → furniture")
+            verdict = "non_planar"
+        elif roughness > max_roughness * 0.7:
+            verdict = "borderline"
         else:
-            # Debug: show roughness for walls that pass
-            if roughness > max_roughness * 0.7:
-                _dprint(f"      Wall {i}: borderline roughness "
-                      f"({roughness:.3f}m, threshold={max_roughness:.3f}m, "
-                      f"{len(pts):,} pts)")
+            verdict = "planar"
+        _dprint(f"      WALL_ROUGHNESS wall={i} verdict={verdict} "
+                f"roughness={roughness:.4f}m thickness={thickness:.4f}m "
+                f"vertical={verticality:.3f} npts={len(pts)} "
+                f"threshold={max_roughness:.4f}m")
 
     cleaned_walls = []
     cleaned_models = []
@@ -2487,176 +2533,213 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
 
     _ui("Detecting walls")
 
+    # Performance instrumentation (A4): per-stage wall-clock timing.  Each
+    # stage emits a parser-friendly STAGE_TIME line so a dashboard can show
+    # a stacked-bar breakdown of where extract_walls spends its budget.
+    _stage_times = []
+    def _stage(name):
+        return _StageTimer(name, _stage_times)
+
+    _t_extract_walls = time.time()
+
     # ── PASS 1: standard RANSAC (strict) ──
     _ui(f"  PASS 1: Strict ({height_span_strict * 100:.0f}%)")
-    walls_p1, models_p1, furn_p1, remaining = detect_walls_single_pass(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_strict, max_planes, min_plane_size,
-        num_iterations, seed_offset=100)
-    all_walls.extend(walls_p1)
-    all_wall_plane_models.extend(models_p1)
-    all_furniture.extend(furn_p1)
-    _dprint(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
+    with _stage("pass1_strict"):
+        walls_p1, models_p1, furn_p1, remaining = detect_walls_single_pass(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_strict, max_planes, min_plane_size,
+            num_iterations, seed_offset=100)
+        all_walls.extend(walls_p1)
+        all_wall_plane_models.extend(models_p1)
+        all_furniture.extend(furn_p1)
+        _dprint(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
 
     _dprint(f"\n    --- FIRST RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_first"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # L-wall adjacency sweep
     _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (post pass 1) ---")
-    all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_medium,
-        edge_search_radius=0.40,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations)
+    with _stage("lwall_post_pass1"):
+        all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_medium,
+            edge_search_radius=0.40,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations)
 
     # ── PASS 2: normal-clustered (medium) ──
     _ui(f"  PASS 2: Normal-clustered medium ({height_span_medium * 100:.0f}%)")
-    walls_nc, models_nc, furn_nc, remaining = detect_walls_normal_clustered(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_medium,
-        max_planes_per_bin=5,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations,
-        bin_width_deg=15)
-    all_walls.extend(walls_nc)
-    all_wall_plane_models.extend(models_nc)
-    all_furniture.extend(furn_nc)
-    _dprint(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
+    with _stage("pass2_medium"):
+        walls_nc, models_nc, furn_nc, remaining = detect_walls_normal_clustered(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_medium,
+            max_planes_per_bin=5,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations,
+            bin_width_deg=15)
+        all_walls.extend(walls_nc)
+        all_wall_plane_models.extend(models_nc)
+        all_furniture.extend(furn_nc)
+        _dprint(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
 
     _dprint(f"\n    --- SECOND RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_second"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # ── PASS 3: normal-clustered (relaxed) ──
     _ui(f"  PASS 3: Normal-clustered relaxed ({height_span_relaxed * 100:.0f}%)")
-    walls_nc2, models_nc2, furn_nc2, remaining = detect_walls_normal_clustered(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_relaxed,
-        max_planes_per_bin=3,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations,
-        bin_width_deg=15)
-    all_walls.extend(walls_nc2)
-    all_wall_plane_models.extend(models_nc2)
-    all_furniture.extend(furn_nc2)
-    _dprint(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
+    with _stage("pass3_relaxed"):
+        walls_nc2, models_nc2, furn_nc2, remaining = detect_walls_normal_clustered(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_relaxed,
+            max_planes_per_bin=3,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations,
+            bin_width_deg=15)
+        all_walls.extend(walls_nc2)
+        all_wall_plane_models.extend(models_nc2)
+        all_furniture.extend(furn_nc2)
+        _dprint(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
 
     _dprint(f"\n    --- THIRD RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_third"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # Final L-wall adjacency
     _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (final) ---")
-    all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_relaxed,
-        edge_search_radius=0.50,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations)
+    with _stage("lwall_final"):
+        all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_relaxed,
+            edge_search_radius=0.50,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations)
 
     # ── SMALL WALL RECOVERY ──
     if config.small_wall_recovery_enabled:
         _dprint(f"\n    --- SMALL WALL RECOVERY (≥{config.small_wall_height_span_ratio*100:.0f}% height, "
               f"≤{config.small_wall_max_thickness}m thick) ---")
-        sw_walls, sw_models, remaining = detect_small_walls(
-            remaining, ransac_threshold, dbscan_eps,
-            vertical_axis, height_min, height_range,
-            config)
-        all_walls.extend(sw_walls)
-        all_wall_plane_models.extend(sw_models)
+        with _stage("small_wall_recovery"):
+            sw_walls, sw_models, remaining = detect_small_walls(
+                remaining, ransac_threshold, dbscan_eps,
+                vertical_axis, height_min, height_range,
+                config)
+            all_walls.extend(sw_walls)
+            all_wall_plane_models.extend(sw_models)
 
-        if sw_walls:
-            # Recovery pass: reclaim nearby remaining points for new small walls
-            all_walls, remaining = recover_wall_points_iterative(
-                all_walls, all_wall_plane_models, remaining,
-                ransac_threshold, spatial_proximity_radius)
+            if sw_walls:
+                # Recovery pass: reclaim nearby remaining points for new small walls
+                all_walls, remaining = recover_wall_points_iterative(
+                    all_walls, all_wall_plane_models, remaining,
+                    ransac_threshold, spatial_proximity_radius)
 
     # ── SPATIAL CLUSTER RECOVERY ──
     if config.spatial_cluster_recovery_enabled:
         _dprint(f"\n    --- SPATIAL CLUSTER RECOVERY (DBSCAN → planarity check) ---")
-        sc_walls, sc_models, remaining = recover_wall_clusters(
-            remaining, ransac_threshold, vertical_axis,
-            height_min, height_range, config)
-        all_walls.extend(sc_walls)
-        all_wall_plane_models.extend(sc_models)
+        with _stage("spatial_cluster_recovery"):
+            sc_walls, sc_models, remaining = recover_wall_clusters(
+                remaining, ransac_threshold, vertical_axis,
+                height_min, height_range, config)
+            all_walls.extend(sc_walls)
+            all_wall_plane_models.extend(sc_models)
 
-        if sc_walls:
+            if sc_walls:
+                all_walls, remaining = recover_wall_points_iterative(
+                    all_walls, all_wall_plane_models, remaining,
+                    ransac_threshold, spatial_proximity_radius)
+
+    # ── WALL EXTRACTION FROM LARGE REST CLUSTERS ──
+    _dprint(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
+    with _stage("rest_cluster_walls"):
+        lrc_walls, lrc_models, remaining = extract_walls_from_rest_clusters(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range)
+        all_walls.extend(lrc_walls)
+        all_wall_plane_models.extend(lrc_models)
+
+        if lrc_walls:
             all_walls, remaining = recover_wall_points_iterative(
                 all_walls, all_wall_plane_models, remaining,
                 ransac_threshold, spatial_proximity_radius)
 
-    # ── WALL EXTRACTION FROM LARGE REST CLUSTERS ──
-    _dprint(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
-    lrc_walls, lrc_models, remaining = extract_walls_from_rest_clusters(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range)
-    all_walls.extend(lrc_walls)
-    all_wall_plane_models.extend(lrc_models)
-
-    if lrc_walls:
-        all_walls, remaining = recover_wall_points_iterative(
-            all_walls, all_wall_plane_models, remaining,
-            ransac_threshold, spatial_proximity_radius)
-
     # ── THICKNESS FILTER ──
     _dprint(f"\nTHICKNESS FILTER...")
-    all_walls, all_wall_plane_models, remaining = split_thick_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, vertical_axis, height_min, height_range,
-        max_wall_thickness=0.25, min_plane_size=min_plane_size,
-        height_span_ratio=height_span_relaxed,
-        num_iterations=num_iterations)
+    with _stage("thickness_filter"):
+        all_walls, all_wall_plane_models, remaining = split_thick_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, vertical_axis, height_min, height_range,
+            max_wall_thickness=0.25, min_plane_size=min_plane_size,
+            height_span_ratio=height_span_relaxed,
+            num_iterations=num_iterations)
 
     # ── FURNITURE EXTRACTION ──
     _dprint(f"\nEXTRACTING FURNITURE...")
-    all_walls, all_wall_plane_models, extracted_furniture = furniture_extraction(
-        all_walls, all_wall_plane_models, dbscan_eps * 0.7,
-        vertical_axis, height_min, height_range,
-        connectivity_radius=0.25,
-        min_furniture_size=800,
-        isolation_distance=0.35)
+    with _stage("furniture_extraction"):
+        all_walls, all_wall_plane_models, extracted_furniture = furniture_extraction(
+            all_walls, all_wall_plane_models, dbscan_eps * 0.7,
+            vertical_axis, height_min, height_range,
+            connectivity_radius=0.25,
+            min_furniture_size=800,
+            isolation_distance=0.35)
 
-    for furn_model, furn_cloud, furn_span in all_furniture:
-        remaining = remaining + furn_cloud
-    remaining = remaining + extracted_furniture
+        for furn_model, furn_cloud, furn_span in all_furniture:
+            remaining = remaining + furn_cloud
+        remaining = remaining + extracted_furniture
 
     # ── PARALLEL FURNITURE FILTER ──
     # Removes surfaces that are parallel to and close to a taller wall
     # (kitchen counters, cabinet fronts, shelves).
     _dprint(f"\nPARALLEL FURNITURE FILTER...")
-    all_walls, all_wall_plane_models, parallel_furniture = filter_parallel_furniture(
-        all_walls, all_wall_plane_models, vertical_axis,
-        height_min, height_range)
-    remaining = remaining + parallel_furniture
+    with _stage("parallel_filter"):
+        all_walls, all_wall_plane_models, parallel_furniture = filter_parallel_furniture(
+            all_walls, all_wall_plane_models, vertical_axis,
+            height_min, height_range)
+        remaining = remaining + parallel_furniture
 
     # ── SURFACE ROUGHNESS FILTER ──
     # Remove non-planar surfaces BEFORE final recovery so they don't
     # absorb additional nearby points.
     _dprint(f"\nSURFACE ROUGHNESS FILTER (pre-recovery)...")
-    all_walls, all_wall_plane_models, rough_furniture = filter_non_planar_surfaces(
-        all_walls, all_wall_plane_models, config)
-    remaining = remaining + rough_furniture
+    with _stage("roughness_filter_pre"):
+        all_walls, all_wall_plane_models, rough_furniture = filter_non_planar_surfaces(
+            all_walls, all_wall_plane_models, config)
+        remaining = remaining + rough_furniture
 
     # ── FINAL RECOVERY ──
     _dprint(f"\nFINAL RECOVERING...")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius * 0.7,
-        max_iterations=3)
+    with _stage("recovery_final"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius * 0.7,
+            max_iterations=3)
 
     _dprint(f"\nTotal walls: {len(all_walls)}")
+
+    # Performance instrumentation (A4): emit a single block summarising the
+    # per-stage timing breakdown.  One STAGE_TIME line per stage, plus a
+    # summary line, all parser-friendly key=value.
+    extract_total = time.time() - _t_extract_walls
+    _dprint(f"\n    --- STAGE TIMINGS (extract_walls) ---")
+    for s_name, s_elapsed in _stage_times:
+        pct = (s_elapsed / extract_total * 100.0) if extract_total > 0 else 0.0
+        _dprint(f"    STAGE_TIME stage={s_name:<26s} seconds={s_elapsed:7.3f} "
+                f"pct={pct:5.1f}%")
+    _dprint(f"    STAGE_TIME stage={'extract_walls_total':<26s} "
+            f"seconds={extract_total:7.3f} pct=100.0%")
 
     final_walls = [(all_wall_plane_models[i], all_walls[i])
                    for i in range(len(all_walls))]
@@ -2813,6 +2896,13 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     min_range_axis = min(ranges, key=ranges.get)
     VERTICAL_AXIS = {'X': 0, 'Y': 1, 'Z': 2}[min_range_axis]
     UP_VECTOR = np.array([1.0 if i == VERTICAL_AXIS else 0.0 for i in range(3)])
+    # Performance instrumentation (E6): surface the auto-detected vertical
+    # axis so dashboards can label per-storey orientation without inferring
+    # it from height bounds.
+    _ui(f"Vertical axis: {min_range_axis} "
+        f"(range={ranges[min_range_axis]:.2f} m, "
+        f"horizontal extents: "
+        f"{', '.join(f'{k}={v:.2f}m' for k, v in ranges.items() if k != min_range_axis)})")
 
     heights = points[:, VERTICAL_AXIS]
     HEIGHT_MIN = np.percentile(heights, 2)
