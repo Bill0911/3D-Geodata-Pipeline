@@ -1499,12 +1499,18 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
             # Gate 2 (saddle depth):  saddle_depth ≤ watershed_saddle_max_m —
             #         the deepest cell on the boundary still sits within
             #         half-a-doorway-width of some wall.  Catches fictional
-            #         cuts perpendicular to a corridor axis: their saddle is
-            #         mid-corridor (≥ corridor half-width), well past 0.7 m.
-            # Gate 3 (3D wall-plane):  even after gates 1 & 2 pass, if the
-            #         deepest saddle's nearest RANSAC wall plane is farther
-            #         than no_wall_thresh, no real wall exists in 3D along the
-            #         boundary — force a merge.
+            #         cuts across passages wider than ~1.4 m.
+            # Gate 3 (3D wall-plane @ SADDLE):  evaluate the RANSAC wall-plane
+            #         distance ONLY at the deepest (saddle) cell, NOT the
+            #         union of every boundary cell.  Boundary endpoints always
+            #         touch corridor walls and yield distance≈0 — that's why
+            #         the union-of-cells form of the test is useless for
+            #         "is there a wall here?" decisions.  At the saddle cell:
+            #             - real doorway → cell is co-planar with the
+            #               surrounding wall → distance ≈ 0 → keep.
+            #             - fictional corridor cut → cell is mid-corridor in
+            #               free air → distance ≈ corridor_half_width →
+            #               force merge when > no_wall_thresh.
             bcells = pair_boundary_cells.get((a, b), [])
             if not bcells:
                 would_merge = True
@@ -1520,21 +1526,23 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
                 would_merge = not (gate_wall_mask and gate_saddle)
 
-                # Gate 3 — only run if the boundary is still alive after 1 & 2,
-                # since the 3D check is the most expensive (per-cell plane
-                # distance over every wall plane).
+                # Gate 3 — only run if the boundary is still alive after 1 & 2.
+                # Locate the boundary's deepest cell (largest 2D distance-to-
+                # wall) and evaluate the 3D plane test on that single cell.
                 if (not would_merge
                         and config.saddle_wall_check_enabled
                         and plane_eqs is not None):
-                    bcell_f = bcell_arr.astype(float)
-                    _is_on_plane, saddle_dist = _saddle_on_wall_plane(
-                        bcell_f[:, 0], bcell_f[:, 1],
+                    bcell_dists_2d = dist[bcell_arr[:, 0], bcell_arr[:, 1]]
+                    deepest = int(np.argmax(bcell_dists_2d))
+                    sr, sc = float(bcell_arr[deepest, 0]), float(bcell_arr[deepest, 1])
+                    _is_on_plane, saddle_plane_dist = _saddle_on_wall_plane(
+                        np.array([sr]), np.array([sc]),
                         plane_eqs, ransac_threshold,
                         floor_height, vertical_axis, horiz_axes,
                         origin, grid_res, config, return_distance=True,
                     )
-                    saddle_plane_distances.append(saddle_dist)
-                    if saddle_dist > no_wall_thresh:
+                    saddle_plane_distances.append(saddle_plane_dist)
+                    if saddle_plane_dist > no_wall_thresh:
                         would_merge = True
                         n_no_wall_merges += 1
                 else:
