@@ -1478,6 +1478,30 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         wall_dist_grid = None
         strict_mode = False  # nothing to compare against → fall back to legacy
 
+    # ── Per-pair gate diagnostic file (debug aid) ──
+    # Always written to the run folder when strict mode is active, so a single
+    # re-run produces a complete trace of which boundary failed which gate.
+    _gate_log_lines = []
+    _gate_log_path = None
+    try:
+        _gate_log_path = os.path.join(
+            grid_info.get('run_folder', '.') if isinstance(grid_info, dict) else '.',
+            'watershed_gate_trace.log',
+        )
+    except Exception:
+        _gate_log_path = None
+    _gate_log_lines.append(
+        f"plane_eqs={'NONE' if plane_eqs is None else len(plane_eqs)}  "
+        f"ransac_thresh={ransac_threshold:.4f}  "
+        f"no_wall_thresh={no_wall_thresh:.4f}  "
+        f"saddle_max={config.watershed_saddle_max_m:.3f}  "
+        f"strict_min_frac={strict_min_fraction if strict_mode else 'n/a'}  "
+        f"strict_wall_dist={strict_wall_dist_m if strict_mode else 'n/a'}  "
+        f"strict_mode={strict_mode}\n"
+        f"{'pair':<10} {'sad_2D':>7} {'frac_w':>7} {'g1':>4} {'g2':>4} "
+        f"{'sad_xy':<18} {'plane_d':>8} {'g3':>4}  decision"
+    )
+
     for (a, b), saddle_depth in sorted_pairs:
         peak_a = peak_depths.get(a, 0)
         peak_b = peak_depths.get(b, 0)
@@ -1526,15 +1550,17 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
                 would_merge = not (gate_wall_mask and gate_saddle)
 
-                # Gate 3 — only run if the boundary is still alive after 1 & 2.
-                # Locate the boundary's deepest cell (largest 2D distance-to-
-                # wall) and evaluate the 3D plane test on that single cell.
-                if (not would_merge
-                        and config.saddle_wall_check_enabled
+                # Gate 3 — always run when planes available, both for the
+                # decision (when 1+2 already passed) AND for the trace log.
+                saddle_plane_dist = float('nan')
+                sx_world = sy_world = float('nan')
+                if (config.saddle_wall_check_enabled
                         and plane_eqs is not None):
                     bcell_dists_2d = dist[bcell_arr[:, 0], bcell_arr[:, 1]]
                     deepest = int(np.argmax(bcell_dists_2d))
                     sr, sc = float(bcell_arr[deepest, 0]), float(bcell_arr[deepest, 1])
+                    sx_world = origin[0] + (sc + 0.5) * grid_res
+                    sy_world = origin[1] + (sr + 0.5) * grid_res
                     _is_on_plane, saddle_plane_dist = _saddle_on_wall_plane(
                         np.array([sr]), np.array([sc]),
                         plane_eqs, ransac_threshold,
@@ -1542,7 +1568,7 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                         origin, grid_res, config, return_distance=True,
                     )
                     saddle_plane_distances.append(saddle_plane_dist)
-                    if saddle_plane_dist > no_wall_thresh:
+                    if not would_merge and saddle_plane_dist > no_wall_thresh:
                         would_merge = True
                         n_no_wall_merges += 1
                 else:
@@ -1550,6 +1576,17 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
                 if would_merge:
                     n_strict_merges += 1
+
+                # Trace line for this pair
+                gate3_pass = saddle_plane_dist <= no_wall_thresh
+                _gate_log_lines.append(
+                    f"({a:>2},{b:>2})    {saddle_depth:>6.3f}  {frac_on_wall:>6.2f}  "
+                    f"{'OK' if gate_wall_mask else 'X':>4} "
+                    f"{'OK' if gate_saddle else 'X':>4} "
+                    f"({sx_world:>5.2f},{sy_world:>5.2f})  {saddle_plane_dist:>7.3f}  "
+                    f"{'OK' if gate3_pass else 'X':>4}  "
+                    f"{'merge' if would_merge else 'KEEP'}"
+                )
         else:
             # Geometric decision: deep saddle or high ratio → merge (open connection)
             would_merge = (saddle_depth > config.watershed_saddle_max_m
@@ -1588,6 +1625,13 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
             uf.union(a, b)
             n_merged += 1
 
+    # Flush per-pair gate trace to disk (debug aid)
+    if _gate_log_path and _gate_log_lines:
+        try:
+            with open(_gate_log_path, 'w') as fh:
+                fh.write('\n'.join(_gate_log_lines) + '\n')
+        except OSError:
+            pass
 
     # Remap labels through union-find
     label_map = {}
@@ -2151,6 +2195,7 @@ def run_room_segmentation(run_folder, base_name, config=None):
     envelope_filled, floor_grid, wall_barrier, grid_info = _build_grids(
         structural_2d, floor_2d, wall_2d, grid_res, config
     )
+    grid_info['run_folder'] = run_folder  # used by watershed gate trace log
 
     # ── Wall-line barrier override (Approach A) ──
     doorways = []
