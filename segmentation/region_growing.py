@@ -1489,9 +1489,22 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         ratio = saddle_depth / max_peak
 
         if strict_mode:
-            # Strict policy: a watershed boundary is only kept when it actually
-            # runs along the rasterized wall mask in 2D.  Saddle width and
-            # ratio are ignored — every other boundary collapses.
+            # Strict policy: a watershed boundary is only kept when ALL THREE
+            # gates agree it sits at a real doorway, not somewhere mid-corridor.
+            # Any single gate failing collapses the boundary (force-merge).
+            #
+            # Gate 1 (2D wall-mask):  ≥ strict_min_fraction of boundary cells
+            #         lie within strict_wall_dist_m of an actual rasterised
+            #         wall cell — the boundary "hugs" a wall.
+            # Gate 2 (saddle depth):  saddle_depth ≤ watershed_saddle_max_m —
+            #         the deepest cell on the boundary still sits within
+            #         half-a-doorway-width of some wall.  Catches fictional
+            #         cuts perpendicular to a corridor axis: their saddle is
+            #         mid-corridor (≥ corridor half-width), well past 0.7 m.
+            # Gate 3 (3D wall-plane):  even after gates 1 & 2 pass, if the
+            #         deepest saddle's nearest RANSAC wall plane is farther
+            #         than no_wall_thresh, no real wall exists in 3D along the
+            #         boundary — force a merge.
             bcells = pair_boundary_cells.get((a, b), [])
             if not bcells:
                 would_merge = True
@@ -1499,8 +1512,34 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 bcell_arr = np.asarray(bcells, dtype=int)
                 d_to_wall = wall_dist_grid[bcell_arr[:, 0], bcell_arr[:, 1]]
                 frac_on_wall = float(np.mean(d_to_wall <= strict_wall_dist_m))
-                saddle_plane_distances.append(float(np.min(d_to_wall)))
-                would_merge = frac_on_wall < strict_min_fraction
+
+                # Gate 1
+                gate_wall_mask = frac_on_wall >= strict_min_fraction
+                # Gate 2
+                gate_saddle    = saddle_depth <= config.watershed_saddle_max_m
+
+                would_merge = not (gate_wall_mask and gate_saddle)
+
+                # Gate 3 — only run if the boundary is still alive after 1 & 2,
+                # since the 3D check is the most expensive (per-cell plane
+                # distance over every wall plane).
+                if (not would_merge
+                        and config.saddle_wall_check_enabled
+                        and plane_eqs is not None):
+                    bcell_f = bcell_arr.astype(float)
+                    _is_on_plane, saddle_dist = _saddle_on_wall_plane(
+                        bcell_f[:, 0], bcell_f[:, 1],
+                        plane_eqs, ransac_threshold,
+                        floor_height, vertical_axis, horiz_axes,
+                        origin, grid_res, config, return_distance=True,
+                    )
+                    saddle_plane_distances.append(saddle_dist)
+                    if saddle_dist > no_wall_thresh:
+                        would_merge = True
+                        n_no_wall_merges += 1
+                else:
+                    saddle_plane_distances.append(float(np.min(d_to_wall)))
+
                 if would_merge:
                     n_strict_merges += 1
         else:
@@ -1596,12 +1635,15 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     combined_barrier = combined_barrier | watershed_barrier
     if strict_mode:
         _ui(
-            f"Watershed merges (strict wall-mask policy, "
+            f"Watershed merges (strict 3-gate policy: "
             f"≥{strict_min_fraction:.0%} of boundary within "
-            f"{strict_wall_dist_m:.2f} m of a wall cell): "
+            f"{strict_wall_dist_m:.2f} m of wall AND "
+            f"saddle ≤ {config.watershed_saddle_max_m:.2f} m AND "
+            f"3D wall plane ≤ {no_wall_thresh:.2f} m): "
             f"{len(sorted_pairs)} pairs evaluated, "
             f"{n_merged} merged "
-            f"({n_strict_merges} dropped for lack of wall evidence)"
+            f"({n_strict_merges} dropped for lack of wall evidence; "
+            f"{n_no_wall_merges} of those by 3D plane gate)"
         )
     else:
         _ui(

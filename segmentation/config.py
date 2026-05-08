@@ -85,13 +85,14 @@ class SegmentationConfig:
     #   be at least 2 × this wide for its centre to qualify as a peak.  0.4 m
     #   → catches rooms ≥ 0.8 m wide (essentially everything realistic).
     # saddle_max: max distance-transform at boundary BETWEEN two regions before
-    #   they get merged.  0.9 m keeps rooms separate through passages up to
-    #   1.8 m wide.  saddle_ratio = 0.55 prevents merging small rooms whose
-    #   doorway saddle is proportionally deep.  These are independent of
-    #   peak_min_depth: peak controls how many seeds we get; saddle controls
-    #   which seeds get merged back together.
+    #   they get merged.  0.7 m keeps rooms separate through passages up to
+    #   1.4 m wide (residential-doorway upper bound); deeper saddles indicate
+    #   open hallways/archways and force a merge.  saddle_ratio = 0.55
+    #   prevents merging small rooms whose doorway saddle is proportionally
+    #   deep.  These are independent of peak_min_depth: peak controls how many
+    #   seeds we get; saddle controls which seeds get merged back together.
     watershed_peak_min_depth_m: float = 0.4
-    watershed_saddle_max_m: float = 0.9
+    watershed_saddle_max_m: float = 0.7
     watershed_saddle_ratio: float = 0.55
     watershed_min_marker_dist_m: float = 0.8
     watershed_min_room_area_m2: float = 1.5
