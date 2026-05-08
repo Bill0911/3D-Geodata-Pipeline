@@ -49,7 +49,7 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
     def __init__(self, config: PreprocessingConfig = None):
         super().__init__(config or PreprocessingConfig.gaussian_defaults())
 
-    def preprocess(self, file_path: str) -> str:
+    def preprocess(self, file_path: str, output_path: str | None = None) -> str:
         cfg = self.config
 
         # Load .lcc with opacity + flatness
@@ -112,7 +112,7 @@ class GaussianPreprocessingStrategy(PreprocessingStrategy):
         # stages get a clean signal.
         pcd.orient_normals_consistent_tangent_plane(k=15)
 
-        pcd_path = self._save_outputs(file_path, pcd)
+        pcd_path = self._save_outputs(file_path, pcd, output_path=output_path)
         _ui(f"Final: {len(pcd.points):,} points "
             f"(kept {100 * len(pcd.points) / max(n_raw, 1):.1f}% of raw)")
         return pcd_path

@@ -2771,9 +2771,16 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     start_time = time.time()
     os.makedirs(run_folder, exist_ok=True)
 
+    # Layout-aware output dirs: new layout writes RANSAC artifacts under
+    # ``<run_folder>/stages/ransac/`` and the log under ``<run_folder>/logs/``;
+    # legacy layout keeps everything flat in ``run_folder``.
+    from pipeline_paths import stage_dir, logs_dir
+    ransac_out_dir = stage_dir(run_folder, "ransac")
+    log_dir = logs_dir(run_folder)
+
     # Open per-storey log file. Captures every `_dprint` and `_ui` line
-    # regardless of PIPELINE_DEBUG. Lives at <run_folder>/ransac.log.
-    log_path = os.path.join(run_folder, "ransac.log")
+    # regardless of PIPELINE_DEBUG. Lives at <log_dir>/ransac.log.
+    log_path = os.path.join(log_dir, "ransac.log")
     _set_log_file(log_path)
     if _LOG_FH is not None:
         _LOG_FH.write(
@@ -3130,17 +3137,17 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
               f"= {wall_capture_rate:.1f}%")
         
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_floor.ply"), all_floors)
+        os.path.join(ransac_out_dir, f"{base_name}_floor.ply"), all_floors)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_ceiling.ply"), all_ceilings)
+        os.path.join(ransac_out_dir, f"{base_name}_ceiling.ply"), all_ceilings)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_walls.ply"), all_walls)
+        os.path.join(ransac_out_dir, f"{base_name}_walls.ply"), all_walls)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_rest.ply"), rest)
+        os.path.join(ransac_out_dir, f"{base_name}_rest.ply"), rest)
 
     combined = all_floors + all_ceilings + all_walls + rest
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_segmented.ply"), combined)
+        os.path.join(ransac_out_dir, f"{base_name}_segmented.ply"), combined)
 
     plane_data = {
         'floor_planes': [(p[0], len(np.asarray(p[1].points)))
@@ -3153,7 +3160,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         'dbscan_eps': DBSCAN_EPS,
         'height_range': WALL_HEIGHT_RANGE
     }
-    np.save(os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+    np.save(os.path.join(ransac_out_dir, f"{base_name}_plane_models.npy"),
             plane_data, allow_pickle=True)
 
     elapsed = time.time() - start_time

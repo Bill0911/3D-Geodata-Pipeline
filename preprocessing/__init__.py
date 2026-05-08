@@ -57,6 +57,7 @@ def create_strategy(
 def run_preprocessing(
     file_path: str,
     config: PreprocessingConfig = None,
+    output_path: str = None,
 ) -> str:
     """
     Single entry point for the preprocessing stage.
@@ -91,4 +92,4 @@ def run_preprocessing(
     if not check_cloud_density(file_path, strategy.config):
         return None
 
-    return strategy.preprocess(file_path)
+    return strategy.preprocess(file_path, output_path=output_path)

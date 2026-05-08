@@ -365,8 +365,20 @@ def find_run_folders(scan_path: str) -> list[str]:
     return out
 
 
+def _ransac_artifact_dir(run_folder: str) -> str:
+    """New layout puts RANSAC PLYs under stages/ransac/; legacy keeps them flat."""
+    sub = os.path.join(run_folder, "stages", "ransac")
+    return sub if os.path.isdir(sub) else run_folder
+
+
+def _logs_artifact_dir(run_folder: str) -> str:
+    sub = os.path.join(run_folder, "logs")
+    return sub if os.path.isdir(sub) else run_folder
+
+
 def infer_base_name(run_folder: str) -> str:
-    floor_match = glob.glob(os.path.join(run_folder, "*_floor.ply"))
+    rd = _ransac_artifact_dir(run_folder)
+    floor_match = glob.glob(os.path.join(rd, "*_floor.ply"))
     if floor_match:
         return os.path.basename(floor_match[0])[:-len("_floor.ply")]
     return os.path.basename(os.path.dirname(run_folder))
@@ -374,8 +386,10 @@ def infer_base_name(run_folder: str) -> str:
 
 def load_storey(run_folder: str, label: str) -> StoreyData:
     base = infer_base_name(run_folder)
-    log_data = parse_ransac_log(os.path.join(run_folder, "ransac.log"))
-    pm = load_plane_models(os.path.join(run_folder, f"{base}_plane_models.npy"))
+    rd = _ransac_artifact_dir(run_folder)
+    ld = _logs_artifact_dir(run_folder)
+    log_data = parse_ransac_log(os.path.join(ld, "ransac.log"))
+    pm = load_plane_models(os.path.join(rd, f"{base}_plane_models.npy"))
     sd = StoreyData(label=label, run_folder=run_folder, base_name=base)
     for k, v in log_data.items():
         if hasattr(sd, k):
@@ -383,10 +397,10 @@ def load_storey(run_folder: str, label: str) -> StoreyData:
     for k, v in pm.items():
         if hasattr(sd, k):
             setattr(sd, k, v)
-    sd.n_floor = ply_vertex_count(os.path.join(run_folder, f"{base}_floor.ply"))
-    sd.n_ceiling = ply_vertex_count(os.path.join(run_folder, f"{base}_ceiling.ply"))
-    sd.n_walls = ply_vertex_count(os.path.join(run_folder, f"{base}_walls.ply"))
-    sd.n_rest = ply_vertex_count(os.path.join(run_folder, f"{base}_rest.ply"))
+    sd.n_floor = ply_vertex_count(os.path.join(rd, f"{base}_floor.ply"))
+    sd.n_ceiling = ply_vertex_count(os.path.join(rd, f"{base}_ceiling.ply"))
+    sd.n_walls = ply_vertex_count(os.path.join(rd, f"{base}_walls.ply"))
+    sd.n_rest = ply_vertex_count(os.path.join(rd, f"{base}_rest.ply"))
     return sd
 
 

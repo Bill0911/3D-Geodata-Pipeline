@@ -29,7 +29,7 @@ class LiDARPreprocessingStrategy(PreprocessingStrategy):
     def __init__(self, config: PreprocessingConfig = None):
         super().__init__(config or PreprocessingConfig.lidar_defaults())
 
-    def preprocess(self, file_path: str) -> str:
+    def preprocess(self, file_path: str, output_path: str | None = None) -> str:
         """Run the LiDAR preprocessing pipeline. Returns the .ply path."""
         cfg = self.config
 
@@ -51,7 +51,7 @@ class LiDARPreprocessingStrategy(PreprocessingStrategy):
         pcd = self._normal_consistency_filter(pcd)
         pcd = self._estimate_normals(pcd)
 
-        pcd_path = self._save_outputs(file_path, pcd)
+        pcd_path = self._save_outputs(file_path, pcd, output_path=output_path)
         _ui(f"Final: {len(pcd.points):,} points "
             f"(kept {100 * len(pcd.points) / max(n_raw, 1):.1f}% of raw)")
         return pcd_path

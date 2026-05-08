@@ -134,17 +134,32 @@ def main():
     if not os.path.isdir(run_folder):
         sys.exit(f"Not a directory: {run_folder}")
 
-    walls_glob = glob.glob(os.path.join(run_folder, "*_walls_cleaned.ply"))
+    # Layout-aware artifact discovery: new layout splits RANSAC outputs
+    # under stages/ransac/ and clustering outputs under stages/clustering/;
+    # legacy keeps everything flat. Search both.
+    _here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    from pipeline_paths import stage_dir, logs_dir
+    cluster_dir = stage_dir(run_folder, "clustering", create=False)
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+
+    walls_glob = (glob.glob(os.path.join(cluster_dir, "*_walls_cleaned.ply"))
+                  or glob.glob(os.path.join(run_folder, "*_walls_cleaned.ply")))
     if not walls_glob:
         sys.exit(f"No _walls_cleaned.ply found in {run_folder}")
     walls_path = walls_glob[0]
     base_name = os.path.basename(walls_path).replace("_walls_cleaned.ply", "")
 
-    floor_path = os.path.join(run_folder, f"{base_name}_floor.ply")
-    ceil_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    floor_path = os.path.join(ransac_dir, f"{base_name}_floor.ply")
+    if not os.path.exists(floor_path):
+        floor_path = os.path.join(run_folder, f"{base_name}_floor.ply")
+    ceil_path = os.path.join(ransac_dir, f"{base_name}_ceiling.ply")
+    if not os.path.exists(ceil_path):
+        ceil_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
 
-    # tee stdout into a log file in the run folder
-    log_path = os.path.join(run_folder, "counter_diagnosis.log")
+    # tee stdout into a log file alongside the other stage logs
+    log_path = os.path.join(logs_dir(run_folder), "counter_diagnosis.log")
     log_fp = open(log_path, "w", encoding="utf-8")
     sys.stdout = _Tee(sys.__stdout__, log_fp)
 
@@ -164,7 +179,9 @@ def main():
     # co-planar surfaces (counter front + wall above) end up in the same
     # group, which is exactly what we want — that's the merged-composite
     # case our diagnosis is targeting.
-    plane_path = os.path.join(run_folder, f"{base_name}_plane_models.npy")
+    plane_path = os.path.join(ransac_dir, f"{base_name}_plane_models.npy")
+    if not os.path.exists(plane_path):
+        plane_path = os.path.join(run_folder, f"{base_name}_plane_models.npy")
     plane_data = np.load(plane_path, allow_pickle=True).item()
     wall_planes = plane_data["wall_planes"]   # list of (eq, n_points)
     threshold = float(plane_data["threshold"])

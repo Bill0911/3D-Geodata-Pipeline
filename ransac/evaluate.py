@@ -74,7 +74,19 @@ def evaluate_ransac(run_folder: str, base_name: str) -> dict:
     """
     print("\n── RANSAC Health Check ───────────────────────────────────────────")
 
-    plane_data_path = os.path.join(run_folder, f"{base_name}_plane_models.npy")
+    # Layout-aware: read RANSAC artifacts from <run>/stages/ransac/ when
+    # the run folder uses the new layout, otherwise fall back to flat.
+    import sys
+    _here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+
+    plane_data_path = os.path.join(ransac_dir, f"{base_name}_plane_models.npy")
+    if not os.path.exists(plane_data_path):
+        # Legacy fallback
+        plane_data_path = os.path.join(run_folder, f"{base_name}_plane_models.npy")
     if not os.path.exists(plane_data_path):
         print(f"  [SKIP] plane_models.npy not found — cannot evaluate.")
         return {"grade": "SKIP", "metrics": {}, "issues": []}
@@ -82,11 +94,12 @@ def evaluate_ransac(run_folder: str, base_name: str) -> dict:
     plane_data = np.load(plane_data_path, allow_pickle=True).item()
 
     def _count_pts(suffix):
-        path = os.path.join(run_folder, f"{base_name}_{suffix}.ply")
-        if not os.path.exists(path):
-            return 0
-        pcd = o3d.io.read_point_cloud(path)
-        return len(pcd.points)
+        for d in (ransac_dir, run_folder):
+            path = os.path.join(d, f"{base_name}_{suffix}.ply")
+            if os.path.exists(path):
+                pcd = o3d.io.read_point_cloud(path)
+                return len(pcd.points)
+        return 0
 
     n_floor   = _count_pts("floor")
     n_ceiling = _count_pts("ceiling")

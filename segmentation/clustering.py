@@ -560,17 +560,23 @@ def run_clustering(run_folder, base_name, visualize=True):
     dict
         Summary: n_structural, n_furniture, n_fill, run_folder, base_name.
     """
-    rest = load_point_cloud(os.path.join(run_folder, f"{base_name}_rest.ply"))
-    floor_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_floor.ply"))
+    # Layout-aware dirs: new layout reads from <run>/stages/ransac/ and
+    # writes into <run>/stages/clustering/; legacy keeps everything flat.
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering")
 
-    ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    rest = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_rest.ply"))
+    floor_pcd = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_floor.ply"))
+
+    ceiling_path = os.path.join(ransac_dir, f"{base_name}_ceiling.ply")
     if os.path.isfile(ceiling_path):
         ceiling_pcd = load_point_cloud(ceiling_path)
     else:
         ceiling_pcd = o3d.geometry.PointCloud()
         _dprint(f"  WARNING: ceiling.ply not found — using empty ceiling")
 
-    walls_path = os.path.join(run_folder, f"{base_name}_walls.ply")
+    walls_path = os.path.join(ransac_dir, f"{base_name}_walls.ply")
     if os.path.isfile(walls_path):
         walls_pcd = load_point_cloud(walls_path)
     else:
@@ -583,7 +589,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Walls points:   {len(walls_pcd.points):,}")
 
     plane_data = np.load(
-        os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+        os.path.join(ransac_dir, f"{base_name}_plane_models.npy"),
         allow_pickle=True
     ).item()
 
@@ -730,14 +736,14 @@ def run_clustering(run_folder, base_name, visualize=True):
 
         if n_doors_removed > 0:
             doors_pcd = walls_pcd.select_by_index(door_removed_indices)
-            doors_path = os.path.join(run_folder, f"{base_name}_doors_removed.ply")
+            doors_path = os.path.join(cluster_dir, f"{base_name}_doors_removed.ply")
             o3d.io.write_point_cloud(doors_path, doors_pcd)
             _dprint(f"  Removed {n_doors_removed} door panel(s) "
                   f"({len(door_removed_indices):,} pts) → saved to {doors_path}")
 
         if n_ceiling_infra > 0:
             infra_pcd = walls_pcd.select_by_index(ceiling_infra_indices)
-            infra_path = os.path.join(run_folder, f"{base_name}_ceiling_infra_removed.ply")
+            infra_path = os.path.join(cluster_dir, f"{base_name}_ceiling_infra_removed.ply")
             o3d.io.write_point_cloud(infra_path, infra_pcd)
             _dprint(f"  Removed {n_ceiling_infra} ceiling infrastructure cluster(s) "
                   f"({len(ceiling_infra_indices):,} pts) → saved to {infra_path}")
@@ -991,7 +997,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Furniture to remove: {n_furniture_points:,} points "
           f"({n_furniture} clusters)")
 
-    classification_report_path = os.path.join(run_folder, f"{base_name}_classification.npy")
+    classification_report_path = os.path.join(cluster_dir, f"{base_name}_classification.npy")
     np.save(classification_report_path, classification_results, allow_pickle=True)
     _dprint(f"  Saved: {classification_report_path}")
 
@@ -1013,20 +1019,20 @@ def run_clustering(run_folder, base_name, visualize=True):
 
     _ui("Result")
 
-    clustered_rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
+    clustered_rest_path = os.path.join(cluster_dir, f"{base_name}_rest_clustered.ply")
     o3d.io.write_point_cloud(clustered_rest_path, rest)
 
     if n_noise > 0:
-        noise_path = os.path.join(run_folder, f"{base_name}_noise.ply")
+        noise_path = os.path.join(cluster_dir, f"{base_name}_noise.ply")
         o3d.io.write_point_cloud(noise_path, noise_cloud)
 
-    cleaned_walls_path = os.path.join(run_folder, f"{base_name}_walls_cleaned.ply")
+    cleaned_walls_path = os.path.join(cluster_dir, f"{base_name}_walls_cleaned.ply")
     o3d.io.write_point_cloud(cleaned_walls_path, walls_pcd)
 
-    labels_path = os.path.join(run_folder, f"{base_name}_cluster_labels.npy")
+    labels_path = os.path.join(cluster_dir, f"{base_name}_cluster_labels.npy")
     np.save(labels_path, labels)
 
-    full_scene_path = os.path.join(run_folder, f"{base_name}_full_segmented.ply")
+    full_scene_path = os.path.join(cluster_dir, f"{base_name}_full_segmented.ply")
     full_scene = floor_pcd + ceiling_pcd + walls_pcd + rest
     o3d.io.write_point_cloud(full_scene_path, full_scene)
 
@@ -1052,17 +1058,17 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Noise discarded:        {n_classified_noise + n_noise:,}")
     _dprint(f"  Kept as structural:     {n_reclaimed_structural:,} ({n_keep_structural} unclassified clusters)")
 
-    structural_clean_path = os.path.join(run_folder, f"{base_name}_structural_clean.ply")
+    structural_clean_path = os.path.join(cluster_dir, f"{base_name}_structural_clean.ply")
     o3d.io.write_point_cloud(structural_clean_path, structural_clean)
     _dprint(f"\n  Saved: {structural_clean_path}")
 
     furniture_cloud = rest_furniture_only
-    furniture_path = os.path.join(run_folder, f"{base_name}_furniture_removed.ply")
+    furniture_path = os.path.join(cluster_dir, f"{base_name}_furniture_removed.ply")
     o3d.io.write_point_cloud(furniture_path, furniture_cloud)
     _dprint(f"  Saved: {furniture_path}")
 
     if n_reclaimed_to_walls > 0:
-        reclaimed_path = os.path.join(run_folder, f"{base_name}_reclaimed_doors_walls.ply")
+        reclaimed_path = os.path.join(cluster_dir, f"{base_name}_reclaimed_doors_walls.ply")
         o3d.io.write_point_cloud(reclaimed_path, reclaim_to_walls)
         _dprint(f"  Saved: {reclaimed_path}")
 
@@ -1207,7 +1213,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         fill_pcd.points = o3d.utility.Vector3dVector(fill_combined_pts)
         fill_pcd.colors = o3d.utility.Vector3dVector(fill_combined_colors)
 
-        fill_only_path = os.path.join(run_folder, f"{base_name}_gap_fill_only.ply")
+        fill_only_path = os.path.join(cluster_dir, f"{base_name}_gap_fill_only.ply")
         o3d.io.write_point_cloud(fill_only_path, fill_pcd)
 
         n_fill_raw = len(fill_combined_pts)
@@ -1226,7 +1232,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         n_after_voxel = len(np.asarray(structural_filled.points))
         n_filled_total = n_after_voxel
 
-        filled_path = os.path.join(run_folder, f"{base_name}_structural_filled.ply")
+        filled_path = os.path.join(cluster_dir, f"{base_name}_structural_filled.ply")
         o3d.io.write_point_cloud(filled_path, structural_filled)
 
         _dprint(f"\n  ─────────────────────────────────")
@@ -1298,10 +1304,18 @@ def visualize_clustering_result(run_folder: str, base_name: str) -> None:
     has finished — a blocking Open3D window inside the stage would pause
     the spinner indefinitely while the user inspects.
     """
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering", create=False)
+
     def _load(name: str) -> o3d.geometry.PointCloud:
-        path = os.path.join(run_folder, f"{base_name}_{name}.ply")
-        if os.path.isfile(path):
-            return o3d.io.read_point_cloud(path)
+        # Search the cluster dir first (most viz artifacts live there),
+        # then ransac (for floor/ceiling), then the run folder root for
+        # legacy layouts.
+        for d in (cluster_dir, ransac_dir, run_folder):
+            path = os.path.join(d, f"{base_name}_{name}.ply")
+            if os.path.isfile(path):
+                return o3d.io.read_point_cloud(path)
         return o3d.geometry.PointCloud()
 
     floor_pcd = _load("floor")

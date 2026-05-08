@@ -330,7 +330,13 @@ def _load_wall_segments(run_folder, base_name, wall_points, plane_data, config):
 
     Returns list[dict] with 'plane_eq' (4-tuple) and 'points' (N×3 array).
     """
-    seg_path = os.path.join(run_folder, f"{base_name}_wall_segments.npy")
+    # Wall segments are an optional RANSAC output — search the new ransac
+    # stage dir first and fall back to the flat run folder for legacy.
+    from pipeline_paths import stage_dir as _stage_dir
+    seg_path = os.path.join(_stage_dir(run_folder, "ransac", create=False),
+                            f"{base_name}_wall_segments.npy")
+    if not os.path.exists(seg_path):
+        seg_path = os.path.join(run_folder, f"{base_name}_wall_segments.npy")
     if os.path.exists(seg_path):
         segments = np.load(seg_path, allow_pickle=True)
         return list(segments)
@@ -600,15 +606,22 @@ def _load_inputs(run_folder, base_name):
       2. floor.ply (raw RANSAC output) — fallback
     Ceiling is no longer loaded; the pipeline focuses on walkable floor area.
     """
-    raw_floor_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_floor.ply"))
-    walls_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_walls_cleaned.ply"))
+    # Layout-aware: read RANSAC outputs from <run>/stages/ransac/ and
+    # clustering outputs from <run>/stages/clustering/. Falls back to flat
+    # ``run_folder`` automatically for legacy run folders.
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering", create=False)
+
+    raw_floor_pcd = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_floor.ply"))
+    walls_pcd = load_point_cloud(os.path.join(cluster_dir, f"{base_name}_walls_cleaned.ply"))
 
     plane_data = np.load(
-        os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+        os.path.join(ransac_dir, f"{base_name}_plane_models.npy"),
         allow_pickle=True
     ).item()
 
-    filled_path = os.path.join(run_folder, f"{base_name}_structural_filled.ply")
+    filled_path = os.path.join(cluster_dir, f"{base_name}_structural_filled.ply")
     raw_floor_pts = np.asarray(raw_floor_pcd.points)
     vertical_axis_idx = None
     ranges = {i: raw_floor_pts[:, i].max() - raw_floor_pts[:, i].min() for i in range(3)}
@@ -1571,10 +1584,28 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     _gate_log_lines = []
     _gate_log_path = None
     try:
-        _gate_log_path = os.path.join(
-            grid_info.get('run_folder', '.') if isinstance(grid_info, dict) else '.',
-            'watershed_gate_trace.log',
-        )
+        # Layout-aware: under new layout the trace file lives in
+        # ``<run>/stages/region_growing/`` so it doesn't pollute the
+        # run-folder root. Filename gets a ``_storey_N`` suffix in
+        # multi-storey runs to avoid clobbering between storeys.
+        from pipeline_paths import is_new_layout, stage_dir
+        rf = (grid_info.get('run_folder', '.') if isinstance(grid_info, dict)
+              else '.')
+        base_for_log = (grid_info.get('base_name', '')
+                        if isinstance(grid_info, dict) else '')
+        if rf and rf != '.' and is_new_layout(rf):
+            log_dir = stage_dir(rf, "region_growing")
+        else:
+            log_dir = rf
+        if "_storey_" in base_for_log:
+            try:
+                idx = int(base_for_log.rsplit("_storey_", 1)[1])
+                log_name = f"watershed_gate_trace_storey_{idx}.log"
+            except ValueError:
+                log_name = "watershed_gate_trace.log"
+        else:
+            log_name = "watershed_gate_trace.log"
+        _gate_log_path = os.path.join(log_dir, log_name)
     except Exception:
         _gate_log_path = None
     _gate_log_lines.append(
@@ -2082,35 +2113,52 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
     indoor_area = sum(r['area_m2'] for r in rooms_data if not r['is_outdoor'])
     outdoor_area = sum(r['area_m2'] for r in rooms_data if r['is_outdoor'])
 
+    # Encode storey index in the JSON metadata so the orchestrator's
+    # cross-storey merger can wrap it into the platform-facing wrapper
+    # without re-parsing the filename.
+    storey_index = 1
+    if "_storey_" in base_name:
+        try:
+            storey_index = int(base_name.rsplit("_storey_", 1)[1])
+        except ValueError:
+            storey_index = 1
+
     output_json = {
-        'apartment': base_name,
-        'run_folder': run_folder,
-        'total_floor_area_m2': round(total_area, 2),
-        'indoor_area_m2': round(indoor_area, 2),
-        'outdoor_area_m2': round(outdoor_area, 2),
-        'n_rooms': len(rooms_data),
-        'grid_resolution_m': round(float(grid_res), 4),
-        'vertical_axis': vertical_axis_name,
-        'horizontal_axes': ['XYZ'[a] for a in horiz_axes],
-        'parameters': {
-            'min_room_area_m2': config.min_room_area_m2,
-            'wall_closing_iters': config.wall_closing_iters,
-            'wall_erosion_iters': config.wall_erosion_iters,
-            'connectivity': config.connectivity,
-            'envelope_closing_iters': config.envelope_closing_iters,
-            'floor_seed_dilation': config.floor_seed_dilation,
-            'ceiling_gap_enabled': config.ceiling_gap_enabled,
-            'bottleneck_enabled': config.bottleneck_enabled,
-            'bottleneck_min_width_m': config.bottleneck_min_width_m,
-            'bottleneck_max_width_m': config.bottleneck_max_width_m,
-            'bottleneck_wall_search_m': config.bottleneck_wall_search_m,
-            'bottleneck_max_aspect_ratio': config.bottleneck_max_aspect_ratio,
-            'voronoi_enabled': config.voronoi_enabled,
+        'metadata': {
+            'apartment': base_name,
+            'storey_index': storey_index,
+            'run_folder': run_folder,
+            'total_floor_area_m2': round(total_area, 2),
+            'indoor_area_m2': round(indoor_area, 2),
+            'outdoor_area_m2': round(outdoor_area, 2),
+            'n_rooms': len(rooms_data),
+            'grid_resolution_m': round(float(grid_res), 4),
+            'vertical_axis': vertical_axis_name,
+            'horizontal_axes': ['XYZ'[a] for a in horiz_axes],
+            'parameters': {
+                'min_room_area_m2': config.min_room_area_m2,
+                'wall_closing_iters': config.wall_closing_iters,
+                'wall_erosion_iters': config.wall_erosion_iters,
+                'connectivity': config.connectivity,
+                'envelope_closing_iters': config.envelope_closing_iters,
+                'floor_seed_dilation': config.floor_seed_dilation,
+                'ceiling_gap_enabled': config.ceiling_gap_enabled,
+                'bottleneck_enabled': config.bottleneck_enabled,
+                'bottleneck_min_width_m': config.bottleneck_min_width_m,
+                'bottleneck_max_width_m': config.bottleneck_max_width_m,
+                'bottleneck_wall_search_m': config.bottleneck_wall_search_m,
+                'bottleneck_max_aspect_ratio': config.bottleneck_max_aspect_ratio,
+                'voronoi_enabled': config.voronoi_enabled,
+            },
         },
-        'rooms': rooms_data
+        'rooms': rooms_data,
     }
 
-    json_path = os.path.join(run_folder, f"{base_name}_rooms.json")
+    # Per-storey rooms.json is intermediate scratch — the orchestrator merges
+    # all storeys' files into one platform-facing rooms.json under result/.
+    from pipeline_paths import stage_dir
+    rg_dir = stage_dir(run_folder, "region_growing")
+    json_path = os.path.join(rg_dir, f"{base_name}_rooms.json")
     with open(json_path, 'w') as f:
         json.dump(output_json, f, indent=2)
     return json_path, total_area, indoor_area, outdoor_area
@@ -2260,7 +2308,31 @@ def _save_room_map(rooms_data, valid_regions, room_labels, combined_barrier,
     ax3.grid(True, alpha=0.2, linewidth=0.5)
 
     plt.tight_layout()
-    map_path = os.path.join(run_folder, f"{base_name}_room_map.png")
+
+    # Publish the room map straight to the user-facing result/ folder.
+    # For new layout this is <root>/result/; for legacy layout we keep
+    # writing next to the other run-folder artifacts.
+    from pipeline_paths import is_new_layout, result_dir as _result_dir
+    if is_new_layout(run_folder):
+        # ``run_folder`` may be the run dir or a storey subfolder. Walk up
+        # until we find the run dir's parent (the input root).
+        rd = run_folder
+        while os.path.basename(rd).startswith("storey_"):
+            rd = os.path.dirname(rd)
+        root_dir = os.path.dirname(rd)
+        result_path = _result_dir(root_dir)
+        # Strip a trailing "_storey_N" so single-storey scans get the
+        # clean ``<base>_room_map.png`` filename and multi-storey scans
+        # get ``<base>_storey_N_room_map.png``.
+        if "_storey_" in base_name:
+            scan_base, suffix = base_name.rsplit("_storey_", 1)
+            map_filename = f"{scan_base}_storey_{suffix}_room_map.png"
+        else:
+            map_filename = f"{base_name}_room_map.png"
+        map_path = os.path.join(result_path, map_filename)
+    else:
+        map_path = os.path.join(run_folder, f"{base_name}_room_map.png")
+
     fig.savefig(map_path, dpi=200, bbox_inches='tight',
                 facecolor='white', edgecolor='none')
     plt.close(fig)
@@ -2314,6 +2386,7 @@ def run_room_segmentation(run_folder, base_name, config=None):
         structural_2d, floor_2d, wall_2d, grid_res, config
     )
     grid_info['run_folder'] = run_folder  # used by watershed gate trace log
+    grid_info['base_name'] = base_name    # carries _storey_N for multi-storey log filenames
 
     # ── Wall-line barrier override (Approach A) ──
     doorways = []
@@ -2329,10 +2402,20 @@ def run_room_segmentation(run_folder, base_name, config=None):
     # remaining points contain wall fragments RANSAC missed.  Full-height
     # columns (floor-to-ceiling) at a given (x,y) are almost certainly
     # wall locations.  Thick blobs (furniture) are filtered out.
-    rest_path = os.path.join(run_folder, f"{base_name}_rest.ply")
-    # Fallback: clustering saves rest_clustered.ply (same points, with colors)
+    # Layout-aware: rest.ply is a RANSAC artifact, rest_clustered.ply is a
+    # clustering artifact. Search both stage dirs (and the run folder root
+    # for legacy layouts).
+    from pipeline_paths import stage_dir as _stage_dir
+    _ransac_dir = _stage_dir(run_folder, "ransac", create=False)
+    _cluster_dir = _stage_dir(run_folder, "clustering", create=False)
+    rest_path = os.path.join(_ransac_dir, f"{base_name}_rest.ply")
     if not os.path.exists(rest_path):
-        rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
+        rest_path = os.path.join(_cluster_dir, f"{base_name}_rest_clustered.ply")
+    if not os.path.exists(rest_path):
+        # Legacy: flat under run folder
+        rest_path = os.path.join(run_folder, f"{base_name}_rest.ply")
+        if not os.path.exists(rest_path):
+            rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
     if os.path.exists(rest_path):
         rest_pcd = load_point_cloud(rest_path)
         rest_points = np.asarray(rest_pcd.points)
@@ -2359,7 +2442,9 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
     # ── Load ceiling (used as additional flood-fill seed + coverage signal) ──
     ceiling_grid = None
-    ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    ceiling_path = os.path.join(_ransac_dir, f"{base_name}_ceiling.ply")
+    if not os.path.exists(ceiling_path):
+        ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
     if os.path.exists(ceiling_path):
         ceiling_pcd = load_point_cloud(ceiling_path)
         ceiling_pts = np.asarray(ceiling_pcd.points)[:, horiz_axes]
@@ -2405,7 +2490,9 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
     if config.ceiling_gap_enabled:
         # Load ceiling only when needed for gap detection
-        ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+        ceiling_path = os.path.join(_ransac_dir, f"{base_name}_ceiling.ply")
+        if not os.path.exists(ceiling_path):
+            ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
         if os.path.exists(ceiling_path):
             ceiling_pcd = load_point_cloud(ceiling_path)
             ceiling_2d = np.asarray(ceiling_pcd.points)[:, horiz_axes]
