@@ -145,17 +145,28 @@ class SegmentationConfig:
     # have only their endpoints near walls → fraction is small → boundary is
     # discarded.
     watershed_strict_min_fraction: float = 0.5
-    # ── Strict-mode Gate 3: wall direction test ──
+    # ── Strict-mode wall-direction test (informational + force-merge) ──
     # At each boundary endpoint, walk this many metres OUTWARD along the
     # boundary's principal axis and count wall_barrier cells in the window.
-    # The fraction must exceed an internal 60% threshold at BOTH endpoints
-    # for the boundary to be kept.  A doorway's surrounding wall runs
-    # PARALLEL to the boundary direction and extends along it for many
-    # cells (its full length, typically metres) → fraction ≈ 100%.  A
-    # corridor cut's walls run PERPENDICULAR to the boundary direction and
-    # only intersect the ahead window for their THICKNESS (~3 cells after
-    # morphological closing) → fraction stays well below 60%.
-    # 0.50 m corresponds to ~7 cells at grid_res=0.07 m, well past
-    # rasterised wall thickness while still short enough that nearby
-    # adjacent-room walls don't accidentally land in the window.
+    # A doorway's surrounding wall runs PARALLEL to the boundary direction
+    # and extends along it for many cells → fraction ≈ 100%.  A corridor
+    # cut's walls run PERPENDICULAR to the boundary direction and only
+    # intersect the ahead window for their THICKNESS (~3 cells after
+    # morphological closing) → fraction stays well below 100%.
+    # 0.50 m ≈ 7 cells at grid_res=0.07 m, well past rasterised wall
+    # thickness while short enough that nearby adjacent-room walls don't
+    # accidentally land in the window.
     watershed_wall_ahead_m: float = 0.50
+
+    # ── Force-merge thresholds (combined-evidence gate) ──
+    # The wall-direction test alone is too aggressive on missed-doorway
+    # rooms (it merges them into the hallway when their RANSAC walls were
+    # not detected).  A boundary is force-merged ONLY when BOTH:
+    #     saddle_depth > watershed_force_merge_saddle_m  (wide passage)
+    #   AND
+    #     dir_frac     < watershed_force_merge_dir_max   (no wall along
+    #                                                     boundary axis)
+    # Tight constrictions (small saddle) are protected as likely real
+    # doorways even when their surrounding walls were missed upstream.
+    watershed_force_merge_saddle_m: float = 0.30
+    watershed_force_merge_dir_max: float = 0.50

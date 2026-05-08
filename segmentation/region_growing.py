@@ -1580,14 +1580,15 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     _gate_log_lines.append(
         f"plane_eqs={'NONE' if plane_eqs is None else len(plane_eqs)}  "
         f"ransac_thresh={ransac_threshold:.4f}  "
-        f"no_wall_thresh={no_wall_thresh:.4f}  "
         f"saddle_max={config.watershed_saddle_max_m:.3f}  "
         f"strict_min_frac={strict_min_fraction if strict_mode else 'n/a'}  "
         f"strict_wall_dist={strict_wall_dist_m if strict_mode else 'n/a'}  "
         f"wall_ahead={config.watershed_wall_ahead_m:.2f} m  "
+        f"force_merge_saddle>{config.watershed_force_merge_saddle_m:.2f} m  "
+        f"force_merge_dir<{config.watershed_force_merge_dir_max:.0%}  "
         f"strict_mode={strict_mode}\n"
         f"{'pair':<10} {'sad_2D':>7} {'frac_w':>7} {'g1':>4} {'g2':>4} "
-        f"{'sad_xy':<18} {'frac_dir':>9} {'g3':>4}  decision"
+        f"{'sad_xy':<18} {'frac_dir':>9} {'wide':>4}  decision"
     )
 
     for (a, b), saddle_depth in sorted_pairs:
@@ -1641,13 +1642,35 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 gate_wall_mask = frac_on_wall >= strict_min_fraction
                 # Gate 2
                 gate_saddle    = saddle_depth <= config.watershed_saddle_max_m
-                # Gate 3 — wall direction test
-                gate_wall_dir, dir_frac = _walls_extend_along_boundary(
+                # Gate 3 — wall direction test (informational only here).
+                _gate_wall_dir, dir_frac = _walls_extend_along_boundary(
                     bcell_arr, wall_barrier, grid_res,
                     ahead_m=config.watershed_wall_ahead_m,
                 )
 
-                would_merge = not (gate_wall_mask and gate_saddle and gate_wall_dir)
+                # ── Combined merge decision ──
+                # A boundary is force-merged ONLY when there is corroborating
+                # evidence from BOTH the geometric saddle AND the wall-
+                # direction test:
+                #   - saddle_depth > saddle_force_merge_m   (wide passage)
+                #   - dir_frac     < dir_force_merge_max    (no wall along
+                #                                            boundary axis)
+                #
+                # Either signal alone is too weak to distinguish a real
+                # doorway whose surrounding wall was missed by upstream
+                # RANSAC from a fictional corridor cut: their point-distance
+                # geometry is identical when the corridor and doorway are
+                # both 0.6–1.4 m wide.  Only when both signals agree is the
+                # boundary clearly mid-open-space rather than at a tight
+                # constriction.  Tight constrictions (small saddle) are
+                # protected as likely real doorways even if upstream walls
+                # were not detected — better to leave a hallway slightly
+                # over-split than to swallow a small bedroom into the
+                # hallway region.
+                gates_pass = gate_wall_mask and gate_saddle  # original strict
+                wide_open  = (saddle_depth > config.watershed_force_merge_saddle_m
+                              and dir_frac  < config.watershed_force_merge_dir_max)
+                would_merge = (not gates_pass) or wide_open
 
                 # Diagnostic only: keep the saddle-cell plane distance in the
                 # trace log so we can spot if Gate 3 misclassifies anything.
@@ -1673,16 +1696,15 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 if would_merge:
                     n_strict_merges += 1
 
-                # Trace line — Gate 3 column now reports wall-direction
-                # fraction (min of both endpoints).  saddle plane distance
-                # kept in trailing column for diagnostic comparison.
+                # Trace line — shows all three signals plus the combined
+                # decision.  'wide' marks the force-merge condition.
                 _gate_log_lines.append(
                     f"({a:>2},{b:>2})    {saddle_depth:>6.3f}  {frac_on_wall:>6.2f}  "
                     f"{'OK' if gate_wall_mask else 'X':>4} "
                     f"{'OK' if gate_saddle else 'X':>4} "
                     f"({sx_world:>5.2f},{sy_world:>5.2f})  "
                     f"{dir_frac:>8.2f}  "
-                    f"{'OK' if gate_wall_dir else 'X':>4}  "
+                    f"{'wide' if wide_open else '   -':>4}  "
                     f"{'merge' if would_merge else 'KEEP'}  "
                     f"plane_d={saddle_plane_dist:.3f}"
                 )
@@ -1786,14 +1808,12 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     combined_barrier = combined_barrier | watershed_barrier
     if strict_mode:
         _ui(
-            f"Watershed merges (strict 3-gate policy: "
-            f"≥{strict_min_fraction:.0%} of boundary within "
-            f"{strict_wall_dist_m:.2f} m of wall AND "
-            f"saddle ≤ {config.watershed_saddle_max_m:.2f} m AND "
-            f"wall extends along boundary {config.watershed_wall_ahead_m:.2f} m): "
-            f"{len(sorted_pairs)} pairs evaluated, "
-            f"{n_merged} merged "
-            f"({n_strict_merges} dropped for lack of doorway-shape evidence)"
+            f"Watershed merges (strict, combined evidence: "
+            f"merge if (frac_w<{strict_min_fraction:.0%} OR "
+            f"saddle>{config.watershed_saddle_max_m:.2f} m) "
+            f"OR (saddle>{config.watershed_force_merge_saddle_m:.2f} m AND "
+            f"dir_frac<{config.watershed_force_merge_dir_max:.0%})): "
+            f"{len(sorted_pairs)} pairs evaluated, {n_merged} merged"
         )
     else:
         _ui(
