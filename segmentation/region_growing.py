@@ -1355,6 +1355,84 @@ def _saddle_on_wall_plane(saddle_rs, saddle_cs, plane_eqs, ransac_threshold,
     return (is_on_plane, min_dist) if return_distance else is_on_plane
 
 
+def _walls_extend_along_boundary(bcell_arr, wall_barrier, grid_res,
+                                 ahead_m=0.30):
+    """
+    Doorway-vs-corridor-cut discriminator based on wall direction relative
+    to boundary direction.
+
+    A real doorway is a *gap in a wall*: the wall's principal axis runs
+    PARALLEL to the watershed boundary (the boundary cuts the door opening,
+    while the surrounding wall continues outward from each jamb in the same
+    direction as the boundary).
+
+    A fictional cut across a corridor is the opposite: the corridor walls
+    run PERPENDICULAR to the boundary (the boundary cuts the corridor axis,
+    while the corridor walls run lengthwise away from the boundary endpoints).
+
+    Test: locate the two extreme endpoints of the boundary along its
+    principal axis; walk a short distance OUTWARD from each endpoint along
+    that same principal axis; check whether wall_barrier exists ahead.
+
+      • Doorway:       wall continues beyond both jambs along boundary axis
+                       → both endpoints have wall ahead → returns True.
+      • Corridor cut:  walls run perpendicular to boundary axis; beyond the
+                       boundary endpoints (in the boundary direction) is
+                       free space (other rooms/outside) → returns False.
+
+    This avoids the unsolvable point-distance ambiguity between a 0.9 m door
+    and a 0.9 m corridor cut: their geometry differs only in wall *direction*,
+    not in wall *distance*.
+
+    Returns True when the boundary looks doorway-like (wall extends along
+    boundary at BOTH endpoints), False otherwise.
+    """
+    if bcell_arr is None or len(bcell_arr) < 2:
+        return False
+
+    pts = bcell_arr.astype(float)
+    centroid = pts.mean(axis=0)
+    centered = pts - centroid
+
+    if len(pts) >= 3:
+        cov = np.cov(centered.T)
+        try:
+            _eigvals, eigvecs = np.linalg.eigh(cov)
+        except np.linalg.LinAlgError:
+            return False
+        principal = eigvecs[:, -1]  # largest eigenvalue → boundary direction
+    else:
+        diff = pts[1] - pts[0]
+        n = float(np.linalg.norm(diff))
+        if n < 1e-9:
+            return False
+        principal = diff / n
+
+    proj = centered @ principal
+    a_idx = int(np.argmin(proj))
+    b_idx = int(np.argmax(proj))
+    endpoint_a = pts[a_idx]
+    endpoint_b = pts[b_idx]
+
+    n_ahead = max(2, int(round(ahead_m / grid_res)))
+    rows, cols = wall_barrier.shape
+
+    def _has_wall_ahead(endpoint, dr, dc):
+        for k in range(1, n_ahead + 1):
+            r = int(round(endpoint[0] + dr * k))
+            c = int(round(endpoint[1] + dc * k))
+            if 0 <= r < rows and 0 <= c < cols and wall_barrier[r, c]:
+                return True
+        return False
+
+    # endpoint_a sits at the negative end of the principal projection,
+    # so "outward" from the boundary is along -principal; symmetrically
+    # for endpoint_b along +principal.
+    a_ok = _has_wall_ahead(endpoint_a, -principal[0], -principal[1])
+    b_ok = _has_wall_ahead(endpoint_b, +principal[0], +principal[1])
+    return a_ok and b_ok
+
+
 def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                            combined_barrier, wall_barrier, grid_res,
                            grid_info, config,
@@ -1524,20 +1602,26 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
             #         the deepest cell on the boundary still sits within
             #         half-a-doorway-width of some wall.  Catches fictional
             #         cuts across passages wider than ~1.4 m.
-            # Gate 3 (3D wall-plane @ SADDLE):  evaluate the RANSAC wall-plane
-            #         distance ONLY at the deepest (saddle) cell, NOT the
-            #         union of every boundary cell.  Boundary endpoints always
-            #         touch corridor walls and yield distance≈0 — that's why
-            #         the union-of-cells form of the test is useless for
-            #         "is there a wall here?" decisions.  At the saddle cell:
-            #             - real doorway → cell is co-planar with the
-            #               surrounding wall → distance ≈ 0 → keep.
-            #             - fictional corridor cut → cell is mid-corridor in
-            #               free air → distance ≈ corridor_half_width →
-            #               force merge when > no_wall_thresh.
+            # Gate 3 (wall extends ALONG boundary):  the actual structural
+            #         test that distinguishes a 0.9 m doorway from a 0.9 m
+            #         corridor cut.  At a doorway, the wall containing the
+            #         door runs parallel to the boundary line, so wall_barrier
+            #         extends outward from BOTH endpoints along the boundary's
+            #         principal axis.  At a corridor cut, the corridor walls
+            #         run PERPENDICULAR to the boundary, so wall_barrier does
+            #         NOT extend along the boundary direction.
+            #         (The earlier 3D-plane-distance form of Gate 3 was
+            #         structurally broken: with N infinite plane equations
+            #         in mixed orientations, every point in an apartment
+            #         sits ~RANSAC-threshold from at least one plane.)
             bcells = pair_boundary_cells.get((a, b), [])
             if not bcells:
                 would_merge = True
+                # Trace placeholders for empty boundary
+                _gate_log_lines.append(
+                    f"({a:>2},{b:>2})    {saddle_depth:>6.3f}     -    "
+                    f"   X    X (  -  ,  -  )       -      X  merge"
+                )
             else:
                 bcell_arr = np.asarray(bcells, dtype=int)
                 d_to_wall = wall_dist_grid[bcell_arr[:, 0], bcell_arr[:, 1]]
@@ -1547,44 +1631,45 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
                 gate_wall_mask = frac_on_wall >= strict_min_fraction
                 # Gate 2
                 gate_saddle    = saddle_depth <= config.watershed_saddle_max_m
+                # Gate 3 — wall direction test
+                gate_wall_dir  = _walls_extend_along_boundary(
+                    bcell_arr, wall_barrier, grid_res,
+                    ahead_m=config.watershed_wall_ahead_m,
+                )
 
-                would_merge = not (gate_wall_mask and gate_saddle)
+                would_merge = not (gate_wall_mask and gate_saddle and gate_wall_dir)
 
-                # Gate 3 — always run when planes available, both for the
-                # decision (when 1+2 already passed) AND for the trace log.
+                # Diagnostic only: keep the saddle-cell plane distance in the
+                # trace log so we can spot if Gate 3 misclassifies anything.
                 saddle_plane_dist = float('nan')
                 sx_world = sy_world = float('nan')
-                if (config.saddle_wall_check_enabled
-                        and plane_eqs is not None):
-                    bcell_dists_2d = dist[bcell_arr[:, 0], bcell_arr[:, 1]]
-                    deepest = int(np.argmax(bcell_dists_2d))
-                    sr, sc = float(bcell_arr[deepest, 0]), float(bcell_arr[deepest, 1])
-                    sx_world = origin[0] + (sc + 0.5) * grid_res
-                    sy_world = origin[1] + (sr + 0.5) * grid_res
+                bcell_dists_2d = dist[bcell_arr[:, 0], bcell_arr[:, 1]]
+                deepest = int(np.argmax(bcell_dists_2d))
+                sr, sc = float(bcell_arr[deepest, 0]), float(bcell_arr[deepest, 1])
+                sx_world = origin[0] + (sc + 0.5) * grid_res
+                sy_world = origin[1] + (sr + 0.5) * grid_res
+                if (config.saddle_wall_check_enabled and plane_eqs is not None):
                     _is_on_plane, saddle_plane_dist = _saddle_on_wall_plane(
                         np.array([sr]), np.array([sc]),
                         plane_eqs, ransac_threshold,
                         floor_height, vertical_axis, horiz_axes,
                         origin, grid_res, config, return_distance=True,
                     )
-                    saddle_plane_distances.append(saddle_plane_dist)
-                    if not would_merge and saddle_plane_dist > no_wall_thresh:
-                        would_merge = True
-                        n_no_wall_merges += 1
-                else:
-                    saddle_plane_distances.append(float(np.min(d_to_wall)))
+                saddle_plane_distances.append(
+                    saddle_plane_dist if saddle_plane_dist == saddle_plane_dist
+                    else float(np.min(d_to_wall))
+                )
 
                 if would_merge:
                     n_strict_merges += 1
 
-                # Trace line for this pair
-                gate3_pass = saddle_plane_dist <= no_wall_thresh
+                # Trace line — Gate 3 column now reports wall-direction result
                 _gate_log_lines.append(
                     f"({a:>2},{b:>2})    {saddle_depth:>6.3f}  {frac_on_wall:>6.2f}  "
                     f"{'OK' if gate_wall_mask else 'X':>4} "
                     f"{'OK' if gate_saddle else 'X':>4} "
                     f"({sx_world:>5.2f},{sy_world:>5.2f})  {saddle_plane_dist:>7.3f}  "
-                    f"{'OK' if gate3_pass else 'X':>4}  "
+                    f"{'OK' if gate_wall_dir else 'X':>4}  "
                     f"{'merge' if would_merge else 'KEEP'}"
                 )
         else:
@@ -1691,11 +1776,10 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
             f"≥{strict_min_fraction:.0%} of boundary within "
             f"{strict_wall_dist_m:.2f} m of wall AND "
             f"saddle ≤ {config.watershed_saddle_max_m:.2f} m AND "
-            f"3D wall plane ≤ {no_wall_thresh:.2f} m): "
+            f"wall extends along boundary {config.watershed_wall_ahead_m:.2f} m): "
             f"{len(sorted_pairs)} pairs evaluated, "
             f"{n_merged} merged "
-            f"({n_strict_merges} dropped for lack of wall evidence; "
-            f"{n_no_wall_merges} of those by 3D plane gate)"
+            f"({n_strict_merges} dropped for lack of doorway-shape evidence)"
         )
     else:
         _ui(

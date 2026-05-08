@@ -145,3 +145,13 @@ class SegmentationConfig:
     # have only their endpoints near walls → fraction is small → boundary is
     # discarded.
     watershed_strict_min_fraction: float = 0.5
+    # ── Strict-mode Gate 3: wall direction test ──
+    # At each boundary endpoint, walk this many metres OUTWARD along the
+    # boundary's principal axis and check for wall_barrier presence.  A
+    # doorway's surrounding wall extends along the boundary direction beyond
+    # both jambs → both endpoints find wall ahead → boundary kept.  A
+    # corridor cut runs perpendicular to its walls → no wall ahead in the
+    # boundary direction → forced merge.  0.30 m corresponds to ~4 cells at
+    # grid_res=0.07 m, enough to clear noise around the endpoint without
+    # picking up walls of adjacent rooms.
+    watershed_wall_ahead_m: float = 0.30
