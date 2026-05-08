@@ -137,7 +137,17 @@
       "Bash(python.exe -m pip install --quiet pypdf)",
       "Bash(python.exe -c ' *)",
       "Bash(python.exe *)",
-      "Bash(awk *)"
+      "Bash(awk *)",
+      "Read(//home/dobermann13/.claude/skills/**)",
+      "Bash(find / -name \"area_measurement*\" -type d)",
+      "Read(//home/dobermann13/.claude/**)",
+      "Read(//root/**)",
+      "Bash(_walls_extend_along_boundary)",
+      "Bash(watershed_wall_ahead_m)",
+      "Bash(powershell.exe -Command \"where.exe python\")",
+      "Bash(/mnt/c/WINDOWS/py.exe tools/ransac_perf_charts.py --out tools/perf_charts_2026-05-08 --scan 'name=apartment path=C:/Users/dober/Desktop/emit-it_appartement-variations_2025-12-08_1542/app_unfiltered_cut/Run_2026-05-08_11-44-21' --scan 'name=patrimonium path=C:/Users/dober/Desktop/emit-it_appartement-variations_2025-12-08_1542/patrimonium' --scan 'name=office path=C:/Users/dober/Desktop/emit-it_appartement-variations_2025-12-08_1542/office/office_bill_clearer_version')",
+      "Bash(/mnt/c/WINDOWS/py.exe -m pip install --quiet matplotlib numpy)",
+      "Bash(/mnt/c/WINDOWS/py.exe -c \"import matplotlib, numpy; print\\('matplotlib', matplotlib.__version__, 'numpy', numpy.__version__\\)\")"
     ]
   },
   "prefersReducedMotion": false
