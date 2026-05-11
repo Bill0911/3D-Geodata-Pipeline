@@ -330,7 +330,13 @@ def _load_wall_segments(run_folder, base_name, wall_points, plane_data, config):
 
     Returns list[dict] with 'plane_eq' (4-tuple) and 'points' (N×3 array).
     """
-    seg_path = os.path.join(run_folder, f"{base_name}_wall_segments.npy")
+    # Wall segments are an optional RANSAC output — search the new ransac
+    # stage dir first and fall back to the flat run folder for legacy.
+    from pipeline_paths import stage_dir as _stage_dir
+    seg_path = os.path.join(_stage_dir(run_folder, "ransac", create=False),
+                            f"{base_name}_wall_segments.npy")
+    if not os.path.exists(seg_path):
+        seg_path = os.path.join(run_folder, f"{base_name}_wall_segments.npy")
     if os.path.exists(seg_path):
         segments = np.load(seg_path, allow_pickle=True)
         return list(segments)
@@ -600,15 +606,22 @@ def _load_inputs(run_folder, base_name):
       2. floor.ply (raw RANSAC output) — fallback
     Ceiling is no longer loaded; the pipeline focuses on walkable floor area.
     """
-    raw_floor_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_floor.ply"))
-    walls_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_walls_cleaned.ply"))
+    # Layout-aware: read RANSAC outputs from <run>/stages/ransac/ and
+    # clustering outputs from <run>/stages/clustering/. Falls back to flat
+    # ``run_folder`` automatically for legacy run folders.
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering", create=False)
+
+    raw_floor_pcd = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_floor.ply"))
+    walls_pcd = load_point_cloud(os.path.join(cluster_dir, f"{base_name}_walls_cleaned.ply"))
 
     plane_data = np.load(
-        os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+        os.path.join(ransac_dir, f"{base_name}_plane_models.npy"),
         allow_pickle=True
     ).item()
 
-    filled_path = os.path.join(run_folder, f"{base_name}_structural_filled.ply")
+    filled_path = os.path.join(cluster_dir, f"{base_name}_structural_filled.ply")
     raw_floor_pts = np.asarray(raw_floor_pcd.points)
     vertical_axis_idx = None
     ranges = {i: raw_floor_pts[:, i].max() - raw_floor_pts[:, i].min() for i in range(3)}
@@ -780,6 +793,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     from scipy.spatial import cKDTree
 
     if not config.doorway_seal_enabled:
+        _ui("Doorway seal: disabled")
         return np.zeros_like(wall_barrier)
 
     # ── Find wall endpoints ──
@@ -797,6 +811,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
     endpoint_mask = wall_barrier & (neighbor_count == 1)
     ep_rows, ep_cols = np.where(endpoint_mask)
     if len(ep_rows) < 2:
+        _ui(f"Doorway seal: {len(ep_rows)} endpoints (need ≥2) — nothing to seal")
         return np.zeros_like(wall_barrier)
 
     ep_coords = np.column_stack([ep_rows, ep_cols]).astype(float)
@@ -819,12 +834,17 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
 
     doorway_barrier = np.zeros((rows, cols), dtype=bool)
     n_sealed = 0
+    n_rej_too_close   = 0   # gap < min_gap
+    n_rej_not_facing  = 0   # endpoint dirs not anti-parallel to gap
+    n_rej_thin_strip  = 0   # perp ray hit wall < min_room_depth on one side
+    n_rej_open_space  = 0   # perp ray exceeded max_room_depth on one side
 
     for i, j in pairs:
         dr = ep_coords[j, 0] - ep_coords[i, 0]
         dc = ep_coords[j, 1] - ep_coords[i, 1]
         dist = np.sqrt(dr * dr + dc * dc)
         if dist < min_gap:
+            n_rej_too_close += 1
             continue
 
         gap_dir = np.array([dr, dc]) / dist
@@ -832,6 +852,7 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
         dot_j = float(ep_dirs[j] @ gap_dir)   # should be > 0 (wall goes away from i)
 
         if not (dot_i < -cos_thresh and dot_j > cos_thresh):
+            n_rej_not_facing += 1
             continue
 
         # ── Perpendicular room-depth check ──
@@ -856,8 +877,10 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
                                 perp_dr_b, perp_dc_b, wall_barrier, max_search)
 
         if d_a < min_depth or d_b < min_depth:
+            n_rej_thin_strip += 1
             continue   # would create a thin strip on one side
         if d_a > max_depth or d_b > max_depth:
+            n_rej_open_space += 1
             continue   # one side is open space (corridor/hallway)
 
         # Draw barrier line from endpoint i to endpoint j
@@ -872,6 +895,16 @@ def _seal_doorway_gaps(wall_barrier, grid_res, config):
                 doorway_barrier[rr, cc] = True
         n_sealed += 1
 
+    _ui(
+        f"Doorway seal: {len(ep_rows)} endpoints, {len(pairs)} candidate pairs "
+        f"(gap ≤ {config.doorway_seal_max_m:.2f} m), {n_sealed} sealed"
+    )
+    _ui(
+        f"  Rejections — too_close:{n_rej_too_close} "
+        f"not_facing:{n_rej_not_facing} "
+        f"thin_strip:{n_rej_thin_strip} "
+        f"open_space:{n_rej_open_space}"
+    )
     return doorway_barrier
 
 
@@ -1277,44 +1310,149 @@ def _build_wall_plane_data(plane_data, config):
     return eqs, threshold
 
 
-def _saddle_on_wall_plane(saddle_r, saddle_c, plane_eqs, ransac_threshold,
+def _saddle_on_wall_plane(saddle_rs, saddle_cs, plane_eqs, ransac_threshold,
                           floor_height, vertical_axis, horiz_axes,
-                          origin, grid_res, config):
+                          origin, grid_res, config, return_distance=False):
     """
-    Return True if the 3D world position of the saddle cell lies on (or very
-    close to) any RANSAC-detected wall plane.
+    Return True if any of the supplied boundary cells lies on (or very close
+    to) any RANSAC-detected wall plane in 3D.
 
-    At a doorway with a missing wall barrier, the saddle sits INSIDE the wall
-    plane (the wall was detected by RANSAC, the 2D barrier just has a gap due
-    to incomplete rasterisation).  At a genuine corridor or L-bend the saddle
-    is in free air, far from any wall plane.
+    A doorway cut into a RANSAC-detected wall has its 2D boundary line bounded
+    by door-jamb cells that sit *exactly* on the wall's 3D plane equation.
+    The middle of the doorway gap is in mid-air and far from the plane.  So
+    when scoring a watershed boundary, sample EVERY cell of that boundary and
+    take the minimum distance to any wall plane: a true doorway will have its
+    jamb cells score ~0 m, while a genuine corridor / L-bend has all cells in
+    free air.
 
-    Threshold: 2 × RANSAC fitting tolerance (typically ≈ 0.10 m).
+    Accepts arrays or scalars for ``saddle_rs`` / ``saddle_cs``.
+
+    Threshold: 0.8 × RANSAC fitting tolerance (typically ≈ 0.04 m).
+
+    When ``return_distance=True`` returns ``(is_on_plane, min_distance_m)``
+    instead of just the bool — used for diagnostic logging.
     """
     if plane_eqs is None or len(plane_eqs) == 0:
-        return False
+        return (False, float('inf')) if return_distance else False
 
-    # Saddle cell → 3D world position at 1 m above floor (mid-wall height)
-    h0 = origin[0] + saddle_c * grid_res
-    h1 = origin[1] + saddle_r * grid_res
+    rs = np.atleast_1d(np.asarray(saddle_rs, dtype=float))
+    cs = np.atleast_1d(np.asarray(saddle_cs, dtype=float))
+    if rs.size == 0:
+        return (False, float('inf')) if return_distance else False
 
-    pos = np.zeros(3)
-    pos[horiz_axes[0]] = h0
-    pos[horiz_axes[1]] = h1
-    pos[vertical_axis] = floor_height + config.saddle_wall_height_min_m + \
+    # Cell centres → 3D world positions at mid-wall height
+    h0 = origin[0] + cs * grid_res
+    h1 = origin[1] + rs * grid_res
+    z  = floor_height + config.saddle_wall_height_min_m + \
         (config.saddle_wall_height_max_m - config.saddle_wall_height_min_m) / 2.0
 
-    # Signed distance to plane: |a·x + b·y + c·z + d| / ||n||
+    pos = np.zeros((rs.size, 3))
+    pos[:, horiz_axes[0]] = h0
+    pos[:, horiz_axes[1]] = h1
+    pos[:, vertical_axis] = z
+
+    # Distance from each cell to each plane: (N_cells, N_planes)
     a, b, c, d = plane_eqs[:, 0], plane_eqs[:, 1], plane_eqs[:, 2], plane_eqs[:, 3]
     norms = np.sqrt(a**2 + b**2 + c**2)
     norms = np.where(norms < 1e-9, 1.0, norms)
-    dists = np.abs(a * pos[0] + b * pos[1] + c * pos[2] + d) / norms
+    # |a·x + b·y + c·z + d| / ||n||
+    dists = np.abs(pos @ plane_eqs[:, :3].T + plane_eqs[:, 3]) / norms
 
-    # Use 0.8× threshold: a true RANSAC-gap doorway has saddle ON the plane
-    # (distance ≈ 0), while incidental proximity to the infinite plane extension
-    # of a distant wall gives distances > 1× threshold.  Staying below 1×
-    # avoids false positives from infinite planes extending through room interiors.
-    return float(np.min(dists)) < 0.8 * ransac_threshold
+    # Use 0.8× threshold: a true RANSAC-gap doorway has at least one jamb cell
+    # exactly ON a wall plane (distance ≈ 0), while incidental proximity to the
+    # infinite plane extension of a distant wall gives distances > 1× threshold.
+    # Staying below 1× avoids false positives from infinite planes extending
+    # through room interiors.
+    min_dist = float(np.min(dists))
+    is_on_plane = min_dist < 0.8 * ransac_threshold
+    return (is_on_plane, min_dist) if return_distance else is_on_plane
+
+
+def _walls_extend_along_boundary(bcell_arr, wall_barrier, grid_res,
+                                 ahead_m=0.50):
+    """
+    Doorway-vs-corridor-cut discriminator based on wall direction relative
+    to boundary direction.
+
+    A real doorway is a *gap in a wall*: the wall's principal axis runs
+    PARALLEL to the watershed boundary (the boundary cuts the door opening,
+    while the surrounding wall continues outward from each jamb in the same
+    direction as the boundary).  Walking N cells outward along the
+    boundary's principal axis from a jamb endpoint lands you back inside
+    the wall — and that wall continues for many cells (its full LENGTH,
+    typically metres).
+
+    A fictional cut across a corridor is the opposite: the corridor walls
+    run PERPENDICULAR to the boundary.  Walking outward along the boundary
+    direction does cross a corridor wall right next to the endpoint (cell 1
+    is wall_barrier in BOTH cases — that's why the naive "any wall ahead"
+    test fails), but it crosses through only the wall's THICKNESS (1–4
+    cells after morphological closing) and exits into the next room.
+
+    Discriminator: count how many of the cells in the ahead window contain
+    wall_barrier.  Doorway → window is *all* wall (wall length ≫ window).
+    Corridor cut → only the first 1–4 cells are wall (wall thickness),
+    after that the next room.
+
+    Returns True when at BOTH endpoints the fraction of cells in the ahead
+    window that are wall_barrier exceeds the corridor wall thickness +
+    margin (≥ 60%).  Returns False otherwise (forces the boundary to merge).
+    """
+    if bcell_arr is None or len(bcell_arr) < 2:
+        return False
+
+    pts = bcell_arr.astype(float)
+    centroid = pts.mean(axis=0)
+    centered = pts - centroid
+
+    if len(pts) >= 3:
+        cov = np.cov(centered.T)
+        try:
+            _eigvals, eigvecs = np.linalg.eigh(cov)
+        except np.linalg.LinAlgError:
+            return False
+        principal = eigvecs[:, -1]  # largest eigenvalue → boundary direction
+    else:
+        diff = pts[1] - pts[0]
+        n = float(np.linalg.norm(diff))
+        if n < 1e-9:
+            return False
+        principal = diff / n
+
+    proj = centered @ principal
+    a_idx = int(np.argmin(proj))
+    b_idx = int(np.argmax(proj))
+    endpoint_a = pts[a_idx]
+    endpoint_b = pts[b_idx]
+
+    n_ahead = max(4, int(round(ahead_m / grid_res)))
+    rows, cols = wall_barrier.shape
+    # Require >60% of the ahead window to be wall.  At wall_closing_iters=2
+    # the rasterised wall thickness is ~3 cells; with n_ahead=7 cells (0.5 m
+    # at 0.07 m grid) a doorway gives ~7/7=100% (wall is many cells long
+    # past the jamb), a corridor cut gives ~3/7=43% (only the wall thickness
+    # is wall_barrier; cells beyond are inside the next room).
+    min_fraction = 0.60
+
+    def _wall_fraction_ahead(endpoint, dr, dc):
+        n_wall = 0
+        n_seen = 0
+        for k in range(1, n_ahead + 1):
+            r = int(round(endpoint[0] + dr * k))
+            c = int(round(endpoint[1] + dc * k))
+            if 0 <= r < rows and 0 <= c < cols:
+                n_seen += 1
+                if wall_barrier[r, c]:
+                    n_wall += 1
+        return (n_wall / n_seen) if n_seen else 0.0
+
+    # endpoint_a sits at the negative end of the principal projection,
+    # so "outward" from the boundary is along -principal; symmetrically
+    # for endpoint_b along +principal.
+    frac_a = _wall_fraction_ahead(endpoint_a, -principal[0], -principal[1])
+    frac_b = _wall_fraction_ahead(endpoint_b, +principal[0], +principal[1])
+    passed = (frac_a >= min_fraction) and (frac_b >= min_fraction)
+    return passed, float(min(frac_a, frac_b))
 
 
 def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
@@ -1341,17 +1479,26 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
     # 2. Find room seeds at local maxima of distance transform
     min_marker_dist_cells = max(3, int(config.watershed_min_marker_dist_m / grid_res))
-    # threshold_abs in metres: ignore peaks in narrow corridors
-    saddle_threshold_m = config.watershed_saddle_max_m
+    # peak_min_depth_m: how far a cell must sit from any wall to qualify as a
+    # room marker.  Independent of saddle_max_m (which controls merge decisions
+    # AFTER seeding) — using a single knob for both conflates "smallest room
+    # we can detect" with "widest passage we still call a doorway".
+    peak_threshold_m = config.watershed_peak_min_depth_m
 
     coords = peak_local_max(
         dist,
         min_distance=min_marker_dist_cells,
-        threshold_abs=saddle_threshold_m,
+        threshold_abs=peak_threshold_m,
         labels=walkable.astype(int),
     )
 
+    _ui(
+        f"Watershed peaks: {len(coords)} "
+        f"(min_dist {config.watershed_min_marker_dist_m:.2f} m, "
+        f"min_depth {peak_threshold_m:.2f} m above wall)"
+    )
     if len(coords) <= 1:
+        _ui("  → ≤1 peak; no splitting performed")
         watershed_barrier = np.zeros_like(walkable, dtype=bool)
         return room_labels, n_regions, watershed_barrier, combined_barrier
 
@@ -1411,7 +1558,69 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
     n_merged = 0
 
     origin = grid_info['origin']
-    n_3d_overrides = 0
+    n_3d_overrides   = 0   # Fix A: wall along boundary → veto a proposed merge
+    n_no_wall_merges = 0   # Fix C': no wall along boundary → force a merge
+    n_strict_merges  = 0   # Strict policy: no wall evidence → merge
+    saddle_plane_distances = []   # diagnostics: every saddle's nearest-plane distance
+
+    no_wall_thresh = config.watershed_no_wall_merge_factor * ransac_threshold
+    strict_mode = config.watershed_require_wall_plane_for_split
+
+    # Pre-compute distance from every cell to the nearest wall_barrier cell
+    # (in metres).  Used by strict mode to test whether a watershed boundary
+    # actually runs along a real wall, instead of just passing near an infinite
+    # plane extension.
+    if strict_mode and np.any(wall_barrier):
+        wall_dist_grid = ndimage.distance_transform_edt(~wall_barrier) * grid_res
+        strict_wall_dist_m  = config.watershed_strict_wall_dist_m
+        strict_min_fraction = config.watershed_strict_min_fraction
+    else:
+        wall_dist_grid = None
+        strict_mode = False  # nothing to compare against → fall back to legacy
+
+    # ── Per-pair gate diagnostic file (debug aid) ──
+    # Always written to the run folder when strict mode is active, so a single
+    # re-run produces a complete trace of which boundary failed which gate.
+    _gate_log_lines = []
+    _gate_log_path = None
+    try:
+        # Layout-aware: under new layout the trace file lives in
+        # ``<run>/stages/region_growing/`` so it doesn't pollute the
+        # run-folder root. Filename gets a ``_storey_N`` suffix in
+        # multi-storey runs to avoid clobbering between storeys.
+        from pipeline_paths import is_new_layout, stage_dir
+        rf = (grid_info.get('run_folder', '.') if isinstance(grid_info, dict)
+              else '.')
+        base_for_log = (grid_info.get('base_name', '')
+                        if isinstance(grid_info, dict) else '')
+        if rf and rf != '.' and is_new_layout(rf):
+            log_dir = stage_dir(rf, "region_growing")
+        else:
+            log_dir = rf
+        if "_storey_" in base_for_log:
+            try:
+                idx = int(base_for_log.rsplit("_storey_", 1)[1])
+                log_name = f"watershed_gate_trace_storey_{idx}.log"
+            except ValueError:
+                log_name = "watershed_gate_trace.log"
+        else:
+            log_name = "watershed_gate_trace.log"
+        _gate_log_path = os.path.join(log_dir, log_name)
+    except Exception:
+        _gate_log_path = None
+    _gate_log_lines.append(
+        f"plane_eqs={'NONE' if plane_eqs is None else len(plane_eqs)}  "
+        f"ransac_thresh={ransac_threshold:.4f}  "
+        f"saddle_max={config.watershed_saddle_max_m:.3f}  "
+        f"strict_min_frac={strict_min_fraction if strict_mode else 'n/a'}  "
+        f"strict_wall_dist={strict_wall_dist_m if strict_mode else 'n/a'}  "
+        f"wall_ahead={config.watershed_wall_ahead_m:.2f} m  "
+        f"force_merge_saddle>{config.watershed_force_merge_saddle_m:.2f} m  "
+        f"force_merge_dir<{config.watershed_force_merge_dir_max:.0%}  "
+        f"strict_mode={strict_mode}\n"
+        f"{'pair':<10} {'sad_2D':>7} {'frac_w':>7} {'g1':>4} {'g2':>4} "
+        f"{'sad_xy':<18} {'frac_dir':>9} {'wide':>4}  decision"
+    )
 
     for (a, b), saddle_depth in sorted_pairs:
         peak_a = peak_depths.get(a, 0)
@@ -1423,35 +1632,158 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
 
         ratio = saddle_depth / max_peak
 
-        # Geometric decision: deep saddle or high ratio → merge (open connection)
-        would_merge = (saddle_depth > config.watershed_saddle_max_m
-                       or ratio > config.watershed_saddle_ratio)
-
-        if would_merge and config.saddle_wall_check_enabled and plane_eqs is not None:
-            # 3D override using RANSAC wall plane equations.
-            # The deepest boundary cell is the saddle — if it lies ON a
-            # detected wall plane the deep saddle is caused by a RANSAC gap
-            # in the 2D barrier (the wall exists in 3D but the rasterisation
-            # left a hole).  Genuine corridors/L-bends have their saddle in
-            # free air, far from any wall plane.
+        if strict_mode:
+            # Strict policy: a watershed boundary is only kept when ALL THREE
+            # gates agree it sits at a real doorway, not somewhere mid-corridor.
+            # Any single gate failing collapses the boundary (force-merge).
+            #
+            # Gate 1 (2D wall-mask):  ≥ strict_min_fraction of boundary cells
+            #         lie within strict_wall_dist_m of an actual rasterised
+            #         wall cell — the boundary "hugs" a wall.
+            # Gate 2 (saddle depth):  saddle_depth ≤ watershed_saddle_max_m —
+            #         the deepest cell on the boundary still sits within
+            #         half-a-doorway-width of some wall.  Catches fictional
+            #         cuts across passages wider than ~1.4 m.
+            # Gate 3 (wall extends ALONG boundary):  the actual structural
+            #         test that distinguishes a 0.9 m doorway from a 0.9 m
+            #         corridor cut.  At a doorway, the wall containing the
+            #         door runs parallel to the boundary line, so wall_barrier
+            #         extends outward from BOTH endpoints along the boundary's
+            #         principal axis.  At a corridor cut, the corridor walls
+            #         run PERPENDICULAR to the boundary, so wall_barrier does
+            #         NOT extend along the boundary direction.
+            #         (The earlier 3D-plane-distance form of Gate 3 was
+            #         structurally broken: with N infinite plane equations
+            #         in mixed orientations, every point in an apartment
+            #         sits ~RANSAC-threshold from at least one plane.)
             bcells = pair_boundary_cells.get((a, b), [])
-            # Use the deepest boundary cell (centre of the gap) for the check
-            saddle_r, saddle_c = max(
-                bcells,
-                key=lambda rc: dist[rc[0], rc[1]],
-                default=(0, 0)
-            )
-            if _saddle_on_wall_plane(saddle_r, saddle_c,
-                                     plane_eqs, ransac_threshold,
-                                     floor_height, vertical_axis, horiz_axes,
-                                     origin, grid_res, config):
-                would_merge = False
-                n_3d_overrides += 1
+            if not bcells:
+                would_merge = True
+                # Trace placeholders for empty boundary
+                _gate_log_lines.append(
+                    f"({a:>2},{b:>2})    {saddle_depth:>6.3f}     -    "
+                    f"   X    X (  -  ,  -  )       -      X  merge"
+                )
+            else:
+                bcell_arr = np.asarray(bcells, dtype=int)
+                d_to_wall = wall_dist_grid[bcell_arr[:, 0], bcell_arr[:, 1]]
+                frac_on_wall = float(np.mean(d_to_wall <= strict_wall_dist_m))
+
+                # Gate 1
+                gate_wall_mask = frac_on_wall >= strict_min_fraction
+                # Gate 2
+                gate_saddle    = saddle_depth <= config.watershed_saddle_max_m
+                # Gate 3 — wall direction test (informational only here).
+                _gate_wall_dir, dir_frac = _walls_extend_along_boundary(
+                    bcell_arr, wall_barrier, grid_res,
+                    ahead_m=config.watershed_wall_ahead_m,
+                )
+
+                # ── Combined merge decision ──
+                # A boundary is force-merged ONLY when there is corroborating
+                # evidence from BOTH the geometric saddle AND the wall-
+                # direction test:
+                #   - saddle_depth > saddle_force_merge_m   (wide passage)
+                #   - dir_frac     < dir_force_merge_max    (no wall along
+                #                                            boundary axis)
+                #
+                # Either signal alone is too weak to distinguish a real
+                # doorway whose surrounding wall was missed by upstream
+                # RANSAC from a fictional corridor cut: their point-distance
+                # geometry is identical when the corridor and doorway are
+                # both 0.6–1.4 m wide.  Only when both signals agree is the
+                # boundary clearly mid-open-space rather than at a tight
+                # constriction.  Tight constrictions (small saddle) are
+                # protected as likely real doorways even if upstream walls
+                # were not detected — better to leave a hallway slightly
+                # over-split than to swallow a small bedroom into the
+                # hallway region.
+                gates_pass = gate_wall_mask and gate_saddle  # original strict
+                wide_open  = (saddle_depth > config.watershed_force_merge_saddle_m
+                              and dir_frac  < config.watershed_force_merge_dir_max)
+                would_merge = (not gates_pass) or wide_open
+
+                # Diagnostic only: keep the saddle-cell plane distance in the
+                # trace log so we can spot if Gate 3 misclassifies anything.
+                saddle_plane_dist = float('nan')
+                sx_world = sy_world = float('nan')
+                bcell_dists_2d = dist[bcell_arr[:, 0], bcell_arr[:, 1]]
+                deepest = int(np.argmax(bcell_dists_2d))
+                sr, sc = float(bcell_arr[deepest, 0]), float(bcell_arr[deepest, 1])
+                sx_world = origin[0] + (sc + 0.5) * grid_res
+                sy_world = origin[1] + (sr + 0.5) * grid_res
+                if (config.saddle_wall_check_enabled and plane_eqs is not None):
+                    _is_on_plane, saddle_plane_dist = _saddle_on_wall_plane(
+                        np.array([sr]), np.array([sc]),
+                        plane_eqs, ransac_threshold,
+                        floor_height, vertical_axis, horiz_axes,
+                        origin, grid_res, config, return_distance=True,
+                    )
+                saddle_plane_distances.append(
+                    saddle_plane_dist if saddle_plane_dist == saddle_plane_dist
+                    else float(np.min(d_to_wall))
+                )
+
+                if would_merge:
+                    n_strict_merges += 1
+
+                # Trace line — shows all three signals plus the combined
+                # decision.  'wide' marks the force-merge condition.
+                _gate_log_lines.append(
+                    f"({a:>2},{b:>2})    {saddle_depth:>6.3f}  {frac_on_wall:>6.2f}  "
+                    f"{'OK' if gate_wall_mask else 'X':>4} "
+                    f"{'OK' if gate_saddle else 'X':>4} "
+                    f"({sx_world:>5.2f},{sy_world:>5.2f})  "
+                    f"{dir_frac:>8.2f}  "
+                    f"{'wide' if wide_open else '   -':>4}  "
+                    f"{'merge' if would_merge else 'KEEP'}  "
+                    f"plane_d={saddle_plane_dist:.3f}"
+                )
+        else:
+            # Geometric decision: deep saddle or high ratio → merge (open connection)
+            would_merge = (saddle_depth > config.watershed_saddle_max_m
+                           or ratio > config.watershed_saddle_ratio)
+
+            # 3D wall-plane analysis on the full boundary.  Used symmetrically:
+            #   • Fix A   : if a wall plane lies along the boundary, the two
+            #               regions ARE separated by a real wall → never merge.
+            #   • Fix C'  : if NO wall plane lies anywhere along the boundary,
+            #               the boundary is fictional (watershed Voronoi-cut
+            #               through open space) → force-merge regardless of
+            #               the saddle decision.
+            if config.saddle_wall_check_enabled and plane_eqs is not None:
+                bcells = pair_boundary_cells.get((a, b), [])
+                if bcells:
+                    bcell_arr = np.asarray(bcells, dtype=float)
+                    is_on_plane, saddle_dist = _saddle_on_wall_plane(
+                        bcell_arr[:, 0], bcell_arr[:, 1],
+                        plane_eqs, ransac_threshold,
+                        floor_height, vertical_axis, horiz_axes,
+                        origin, grid_res, config, return_distance=True
+                    )
+                    saddle_plane_distances.append(saddle_dist)
+
+                    # Fix A: wall present → veto an in-flight merge
+                    if would_merge and is_on_plane:
+                        would_merge = False
+                        n_3d_overrides += 1
+
+                    # Fix C': no wall anywhere → force a merge
+                    if not would_merge and saddle_dist > no_wall_thresh:
+                        would_merge = True
+                        n_no_wall_merges += 1
 
         if would_merge:
             uf.union(a, b)
             n_merged += 1
 
+    # Flush per-pair gate trace to disk (debug aid)
+    if _gate_log_path and _gate_log_lines:
+        try:
+            with open(_gate_log_path, 'w') as fh:
+                fh.write('\n'.join(_gate_log_lines) + '\n')
+        except OSError:
+            pass
 
     # Remap labels through union-find
     label_map = {}
@@ -1505,6 +1837,33 @@ def _split_rooms_watershed(room_labels, n_regions, apartment_interior,
         )
 
     combined_barrier = combined_barrier | watershed_barrier
+    if strict_mode:
+        _ui(
+            f"Watershed merges (strict, combined evidence: "
+            f"merge if (frac_w<{strict_min_fraction:.0%} OR "
+            f"saddle>{config.watershed_saddle_max_m:.2f} m) "
+            f"OR (saddle>{config.watershed_force_merge_saddle_m:.2f} m AND "
+            f"dir_frac<{config.watershed_force_merge_dir_max:.0%})): "
+            f"{len(sorted_pairs)} pairs evaluated, {n_merged} merged"
+        )
+    else:
+        _ui(
+            f"Watershed merges: {len(sorted_pairs)} adjacent pairs evaluated, "
+            f"{n_merged} merged "
+            f"(saddle_max {config.watershed_saddle_max_m:.2f} m, "
+            f"ratio_max {config.watershed_saddle_ratio:.2f}); "
+            f"3D wall veto fired {n_3d_overrides} times, "
+            f"no-wall force-merge fired {n_no_wall_merges} times"
+        )
+    if saddle_plane_distances:
+        spd = np.array(saddle_plane_distances)
+        veto_thresh = 0.8 * ransac_threshold
+        _ui(
+            f"  Saddle-to-nearest-wall-plane distance over {len(spd)} pairs: "
+            f"min={spd.min():.3f} m  median={np.median(spd):.3f} m  "
+            f"max={spd.max():.3f} m  "
+            f"(veto < {veto_thresh:.3f} m, force-merge > {no_wall_thresh:.3f} m)"
+        )
     _ui(f"Watershed: {n_final} rooms found")
     return final_labels, n_final, watershed_barrier, combined_barrier
 
@@ -1754,35 +2113,52 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
     indoor_area = sum(r['area_m2'] for r in rooms_data if not r['is_outdoor'])
     outdoor_area = sum(r['area_m2'] for r in rooms_data if r['is_outdoor'])
 
+    # Encode storey index in the JSON metadata so the orchestrator's
+    # cross-storey merger can wrap it into the platform-facing wrapper
+    # without re-parsing the filename.
+    storey_index = 1
+    if "_storey_" in base_name:
+        try:
+            storey_index = int(base_name.rsplit("_storey_", 1)[1])
+        except ValueError:
+            storey_index = 1
+
     output_json = {
-        'apartment': base_name,
-        'run_folder': run_folder,
-        'total_floor_area_m2': round(total_area, 2),
-        'indoor_area_m2': round(indoor_area, 2),
-        'outdoor_area_m2': round(outdoor_area, 2),
-        'n_rooms': len(rooms_data),
-        'grid_resolution_m': round(float(grid_res), 4),
-        'vertical_axis': vertical_axis_name,
-        'horizontal_axes': ['XYZ'[a] for a in horiz_axes],
-        'parameters': {
-            'min_room_area_m2': config.min_room_area_m2,
-            'wall_closing_iters': config.wall_closing_iters,
-            'wall_erosion_iters': config.wall_erosion_iters,
-            'connectivity': config.connectivity,
-            'envelope_closing_iters': config.envelope_closing_iters,
-            'floor_seed_dilation': config.floor_seed_dilation,
-            'ceiling_gap_enabled': config.ceiling_gap_enabled,
-            'bottleneck_enabled': config.bottleneck_enabled,
-            'bottleneck_min_width_m': config.bottleneck_min_width_m,
-            'bottleneck_max_width_m': config.bottleneck_max_width_m,
-            'bottleneck_wall_search_m': config.bottleneck_wall_search_m,
-            'bottleneck_max_aspect_ratio': config.bottleneck_max_aspect_ratio,
-            'voronoi_enabled': config.voronoi_enabled,
+        'metadata': {
+            'apartment': base_name,
+            'storey_index': storey_index,
+            'run_folder': run_folder,
+            'total_floor_area_m2': round(total_area, 2),
+            'indoor_area_m2': round(indoor_area, 2),
+            'outdoor_area_m2': round(outdoor_area, 2),
+            'n_rooms': len(rooms_data),
+            'grid_resolution_m': round(float(grid_res), 4),
+            'vertical_axis': vertical_axis_name,
+            'horizontal_axes': ['XYZ'[a] for a in horiz_axes],
+            'parameters': {
+                'min_room_area_m2': config.min_room_area_m2,
+                'wall_closing_iters': config.wall_closing_iters,
+                'wall_erosion_iters': config.wall_erosion_iters,
+                'connectivity': config.connectivity,
+                'envelope_closing_iters': config.envelope_closing_iters,
+                'floor_seed_dilation': config.floor_seed_dilation,
+                'ceiling_gap_enabled': config.ceiling_gap_enabled,
+                'bottleneck_enabled': config.bottleneck_enabled,
+                'bottleneck_min_width_m': config.bottleneck_min_width_m,
+                'bottleneck_max_width_m': config.bottleneck_max_width_m,
+                'bottleneck_wall_search_m': config.bottleneck_wall_search_m,
+                'bottleneck_max_aspect_ratio': config.bottleneck_max_aspect_ratio,
+                'voronoi_enabled': config.voronoi_enabled,
+            },
         },
-        'rooms': rooms_data
+        'rooms': rooms_data,
     }
 
-    json_path = os.path.join(run_folder, f"{base_name}_rooms.json")
+    # Per-storey rooms.json is intermediate scratch — the orchestrator merges
+    # all storeys' files into one platform-facing rooms.json under result/.
+    from pipeline_paths import stage_dir
+    rg_dir = stage_dir(run_folder, "region_growing")
+    json_path = os.path.join(rg_dir, f"{base_name}_rooms.json")
     with open(json_path, 'w') as f:
         json.dump(output_json, f, indent=2)
     return json_path, total_area, indoor_area, outdoor_area
@@ -1932,7 +2308,31 @@ def _save_room_map(rooms_data, valid_regions, room_labels, combined_barrier,
     ax3.grid(True, alpha=0.2, linewidth=0.5)
 
     plt.tight_layout()
-    map_path = os.path.join(run_folder, f"{base_name}_room_map.png")
+
+    # Publish the room map straight to the user-facing result/ folder.
+    # For new layout this is <root>/result/; for legacy layout we keep
+    # writing next to the other run-folder artifacts.
+    from pipeline_paths import is_new_layout, result_dir as _result_dir
+    if is_new_layout(run_folder):
+        # ``run_folder`` may be the run dir or a storey subfolder. Walk up
+        # until we find the run dir's parent (the input root).
+        rd = run_folder
+        while os.path.basename(rd).startswith("storey_"):
+            rd = os.path.dirname(rd)
+        root_dir = os.path.dirname(rd)
+        result_path = _result_dir(root_dir)
+        # Strip a trailing "_storey_N" so single-storey scans get the
+        # clean ``<base>_room_map.png`` filename and multi-storey scans
+        # get ``<base>_storey_N_room_map.png``.
+        if "_storey_" in base_name:
+            scan_base, suffix = base_name.rsplit("_storey_", 1)
+            map_filename = f"{scan_base}_storey_{suffix}_room_map.png"
+        else:
+            map_filename = f"{base_name}_room_map.png"
+        map_path = os.path.join(result_path, map_filename)
+    else:
+        map_path = os.path.join(run_folder, f"{base_name}_room_map.png")
+
     fig.savefig(map_path, dpi=200, bbox_inches='tight',
                 facecolor='white', edgecolor='none')
     plt.close(fig)
@@ -1985,6 +2385,8 @@ def run_room_segmentation(run_folder, base_name, config=None):
     envelope_filled, floor_grid, wall_barrier, grid_info = _build_grids(
         structural_2d, floor_2d, wall_2d, grid_res, config
     )
+    grid_info['run_folder'] = run_folder  # used by watershed gate trace log
+    grid_info['base_name'] = base_name    # carries _storey_N for multi-storey log filenames
 
     # ── Wall-line barrier override (Approach A) ──
     doorways = []
@@ -2000,10 +2402,20 @@ def run_room_segmentation(run_folder, base_name, config=None):
     # remaining points contain wall fragments RANSAC missed.  Full-height
     # columns (floor-to-ceiling) at a given (x,y) are almost certainly
     # wall locations.  Thick blobs (furniture) are filtered out.
-    rest_path = os.path.join(run_folder, f"{base_name}_rest.ply")
-    # Fallback: clustering saves rest_clustered.ply (same points, with colors)
+    # Layout-aware: rest.ply is a RANSAC artifact, rest_clustered.ply is a
+    # clustering artifact. Search both stage dirs (and the run folder root
+    # for legacy layouts).
+    from pipeline_paths import stage_dir as _stage_dir
+    _ransac_dir = _stage_dir(run_folder, "ransac", create=False)
+    _cluster_dir = _stage_dir(run_folder, "clustering", create=False)
+    rest_path = os.path.join(_ransac_dir, f"{base_name}_rest.ply")
     if not os.path.exists(rest_path):
-        rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
+        rest_path = os.path.join(_cluster_dir, f"{base_name}_rest_clustered.ply")
+    if not os.path.exists(rest_path):
+        # Legacy: flat under run folder
+        rest_path = os.path.join(run_folder, f"{base_name}_rest.ply")
+        if not os.path.exists(rest_path):
+            rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
     if os.path.exists(rest_path):
         rest_pcd = load_point_cloud(rest_path)
         rest_points = np.asarray(rest_pcd.points)
@@ -2030,7 +2442,9 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
     # ── Load ceiling (used as additional flood-fill seed + coverage signal) ──
     ceiling_grid = None
-    ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    ceiling_path = os.path.join(_ransac_dir, f"{base_name}_ceiling.ply")
+    if not os.path.exists(ceiling_path):
+        ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
     if os.path.exists(ceiling_path):
         ceiling_pcd = load_point_cloud(ceiling_path)
         ceiling_pts = np.asarray(ceiling_pcd.points)[:, horiz_axes]
@@ -2076,7 +2490,9 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
     if config.ceiling_gap_enabled:
         # Load ceiling only when needed for gap detection
-        ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+        ceiling_path = os.path.join(_ransac_dir, f"{base_name}_ceiling.ply")
+        if not os.path.exists(ceiling_path):
+            ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
         if os.path.exists(ceiling_path):
             ceiling_pcd = load_point_cloud(ceiling_path)
             ceiling_2d = np.asarray(ceiling_pcd.points)[:, horiz_axes]
@@ -2196,9 +2612,7 @@ def run_room_segmentation(run_folder, base_name, config=None):
 
 
 if __name__ == "__main__":
-    run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\patrimonium\Storey_2\Run_2026-04-20_09-31-25"
-    base_name = "patrimonium_storey_2"
+    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version\Storey_2\Run_2026-04-30_14-12-14"
+    _base_name = "office_bill_clearer_version_storey_2"
 
-
-
-    result = run_room_segmentation(run_folder, base_name)
+    result = run_room_segmentation(_run_folder, _base_name)

@@ -78,10 +78,10 @@ class PreprocessingConfig:
             voxel_size=0.05,
             coarse_voxel_size=None,
             nb_neighbors=16,
-            std_multiplier=2.6,
+            std_multiplier=2.5,
             normal_radius_multiplier=4,
             normal_max_nn=16,
-            consistency_threshold=0.85,
+            consistency_threshold=0.78,
             density_check_enabled=True,
             max_point_count=30_000_000,
             max_spatial_density=None,
@@ -92,10 +92,10 @@ class PreprocessingConfig:
     def gaussian_defaults(cls) -> "PreprocessingConfig":
         """Default parameters tuned for Gaussian Splatting clouds (.lcc)."""
         return cls(
-            voxel_size=0.058,
+            voxel_size=0.05,
             coarse_voxel_size=0.025,
             nb_neighbors=16,
-            std_multiplier=3.5,
+            std_multiplier=2.5,
             normal_radius_multiplier=6,
             normal_max_nn=30,
             consistency_threshold=0.78,

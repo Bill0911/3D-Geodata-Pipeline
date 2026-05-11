@@ -27,8 +27,8 @@ from pipeline import (process_single_storey, PipelineConfig, RANDOM_SEED,
 
 
 # ── USER CONFIG ──────────────────────────────────────────────────────
-file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\app_unfiltered_cut.las"
-CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
+file_path = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\office\office_bill_clearer_version_preprocessed.ply"
+CONFIG = PipelineConfig(random_seed=RANDOM_SEED, layer_stacking_enabled=True)
 # ─────────────────────────────────────────────────────────────────────
 
 
@@ -36,13 +36,20 @@ def _storey_worker(storey_ply_path, run_folder, base_name, storey_label):
     """Worker for ProcessPoolExecutor — loads PLY and runs RANSAC.
 
     All stdout/stderr (Python prints, Open3D native logging, tracebacks)
-    is redirected into ``<run_folder>/_ransac_bullets.log`` so it cannot
-    interleave with the parent's live spinner. The orchestrator reads
-    the log after the worker finishes and surfaces the ``_ui()`` marker
-    lines as sub-bullets under "Storey N".
+    is redirected into ``<run_folder>/logs/_ransac_bullets.log`` (new layout)
+    or ``<run_folder>/_ransac_bullets.log`` (legacy) so it cannot interleave
+    with the parent's live spinner. The orchestrator reads the log after the
+    worker finishes and surfaces the ``_ui()`` marker lines as sub-bullets
+    under "Storey N".
     """
     os.makedirs(run_folder, exist_ok=True)
-    log_path = os.path.join(run_folder, "_ransac_bullets.log")
+    # Project root must be on sys.path so the worker process can import
+    # ``pipeline_paths`` (workers spawn fresh interpreters).
+    _project_root = os.path.dirname(_RANSAC_DIR)
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
+    from pipeline_paths import logs_dir
+    log_path = os.path.join(logs_dir(run_folder), "_ransac_bullets.log")
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     # OS-level redirect so Open3D / C extensions are silenced too.
     os.dup2(log_fd, 1)
@@ -73,7 +80,7 @@ def detect_storeys_only(ply_path, cfg=None, force_single=False):
         input_dir    : directory containing the input file
         full_filename: original filename
     """
-    cfg = cfg or PipelineConfig(random_seed=RANDOM_SEED)
+    cfg = cfg or CONFIG
 
     input_dir = os.path.dirname(ply_path)
     full_filename = os.path.basename(ply_path)
@@ -104,12 +111,24 @@ def detect_storeys_only(ply_path, cfg=None, force_single=False):
     }
 
 
-def run_ransac_on_detected(detection, cfg=None):
+def run_ransac_on_detected(detection, cfg=None, paths=None):
     """
     Run RANSAC on the storeys produced by detect_storeys_only().
-    Returns the list of run_folder paths.
+
+    Returns the list of run-folder paths suitable for downstream stages
+    (clustering, region growing). For multi-storey, each entry is the
+    storey-rooted folder ``<run>/storey_<N>/``; for single-storey it's the
+    run folder itself.
+
+    Parameters
+    ----------
+    paths : pipeline_paths.RunPaths, optional
+        The orchestrator's run-paths bundle. When provided, RANSAC writes
+        into the new layout under ``paths.run_dir``. When ``None`` (e.g.
+        called from the standalone CLI) a fresh ``RunPaths`` is constructed
+        so the standalone path still produces the new layout.
     """
-    cfg = cfg or PipelineConfig(random_seed=RANDOM_SEED)
+    cfg = cfg or CONFIG
     np.random.seed(RANDOM_SEED)
 
     pcd           = detection["pcd"]
@@ -119,6 +138,18 @@ def run_ransac_on_detected(detection, cfg=None):
     full_filename = detection["full_filename"]
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+    # Project root on sys.path for ``pipeline_paths`` import (matches worker).
+    _project_root = os.path.dirname(_RANSAC_DIR)
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
+    from pipeline_paths import RunPaths
+
+    if paths is None:
+        paths = RunPaths.for_new_run(
+            os.path.join(input_dir, full_filename), run_timestamp=timestamp)
+    paths.n_storeys = max(1, len(storeys))
+    paths.ensure_run_skeleton()
 
     print("=" * 65)
     print("  RANSAC PIPELINE — Unified Single/Multi-Storey (Parallel)")
@@ -130,11 +161,11 @@ def run_ransac_on_detected(detection, cfg=None):
     t_total = time.time()
 
     n_storeys = len(storeys)
-    cloud_folder = os.path.join(input_dir, base_name)
 
     if n_storeys == 1:
         print(f"\n  The building is Single-Storey")
-        run_folder = os.path.join(cloud_folder, f"Run_{timestamp}")
+        run_folder = paths.storey(0).storey_root
+        paths.ensure_storey_skeleton(0)
         result = process_single_storey(
             storeys[0]['pcd'], run_folder, base_name, "")
         all_results = [result]
@@ -145,7 +176,7 @@ def run_ransac_on_detected(detection, cfg=None):
         mode = f"PARALLEL ({max_workers} workers)" if is_parallel else "SEQUENTIAL"
         print(f"\n  The building is Multi-Storey — {n_storeys} storeys, {mode}")
 
-        temp_dir = os.path.join(cloud_folder, "_temp_storeys")
+        temp_dir = paths.temp_storeys_dir
         os.makedirs(temp_dir, exist_ok=True)
 
         worker_args = []
@@ -154,9 +185,10 @@ def run_ransac_on_detected(detection, cfg=None):
             temp_path = os.path.join(temp_dir, f"storey_{idx}.ply")
             o3d.io.write_point_cloud(temp_path, s['pcd'])
 
-            storey_run_folder = os.path.join(
-                cloud_folder, f"Storey_{idx}", f"Run_{timestamp}")
-            storey_base = f"{base_name}_storey_{idx}"
+            paths.ensure_storey_skeleton(idx)
+            storey_paths = paths.storey(idx)
+            storey_run_folder = storey_paths.storey_root
+            storey_base = storey_paths.base_name
             storey_label = f"Storey {idx}/{n_storeys}"
 
             worker_args.append(
@@ -213,9 +245,7 @@ def run_ransac_on_detected(detection, cfg=None):
             'process_time_seconds': pool_elapsed,
             'storey_folders': [r['run_folder'] for r in all_results],
         }
-        meta_path = os.path.join(cloud_folder,
-                                  f"{base_name}_multistorey_meta.npy")
-        np.save(meta_path, meta, allow_pickle=True)
+        np.save(paths.multistorey_meta_npy, meta, allow_pickle=True)
 
     total_time = time.time() - t_total
 

@@ -1,4 +1,0 @@
-Work Summary - Monday, April 20, 2026
-
-1. Region Growing | Voronoi Improvements: Doorways are usually undetected, lead to rooms merged. Some rooms are not splitted correctly, such as one big room is splitted into smaller rooms.This issue is currently being identified
-

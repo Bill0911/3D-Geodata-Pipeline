@@ -230,8 +230,14 @@ class PreprocessingStrategy(ABC):
         self.config = config or PreprocessingConfig()
 
     @abstractmethod
-    def preprocess(self, file_path: str) -> str:
-        pass
+    def preprocess(self, file_path: str, output_path: str | None = None) -> str:
+        """Run the strategy. Returns the path to the saved ``*_preprocessed.ply``.
+
+        ``output_path`` — optional absolute destination passed by the
+        orchestrator so the .ply lands inside the new run-folder layout.
+        When ``None`` the file is written next to the raw input (legacy
+        behaviour preserved for direct callers / tests).
+        """
 
 
     #  SHARED METHODS — called by both strategies
@@ -255,7 +261,7 @@ class PreprocessingStrategy(ABC):
         return filtered_pcd
 
     def _estimate_normals(
-        self, pcd: o3d.geometry.PointCloud,
+        self, pcd: o3d.geometry.PointCloud, orient: bool = True,
     ) -> o3d.geometry.PointCloud:
         radius = self.config.voxel_size * self.config.normal_radius_multiplier
         max_nn = self.config.normal_max_nn
@@ -268,7 +274,8 @@ class PreprocessingStrategy(ABC):
             fast_normal_computation=True,
         )
 
-        pcd.orient_normals_consistent_tangent_plane(k=15)
+        if orient:
+            pcd.orient_normals_consistent_tangent_plane(k=15)
         return pcd
 
     def _normal_consistency_filter(
@@ -337,13 +344,26 @@ class PreprocessingStrategy(ABC):
         self,
         file_path: str,
         pcd: o3d.geometry.PointCloud,
+        output_path: str | None = None,
     ) -> str:
-        output_dir = os.path.dirname(file_path)
-        output_base = os.path.splitext(os.path.basename(file_path))[0]
+        """Persist the preprocessed cloud as a .ply.
 
-        pcd_path = os.path.join(output_dir, f"{output_base}_preprocessed.ply")
-        o3d.io.write_point_cloud(pcd_path, pcd)
+        ``output_path`` — explicit absolute destination. When ``None`` the
+        legacy behaviour kicks in: write next to the raw input as
+        ``<basename>_preprocessed.ply``. The orchestrator passes a path
+        under the new ``run_<ts>/stages/preprocessing/`` layout so the
+        artifact lands in its proper home.
+        """
+        if output_path is None:
+            output_dir = os.path.dirname(file_path)
+            output_base = os.path.splitext(os.path.basename(file_path))[0]
+            output_path = os.path.join(output_dir,
+                                        f"{output_base}_preprocessed.ply")
+        else:
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-        _ui(f"Saved: {os.path.basename(pcd_path)}")
+        o3d.io.write_point_cloud(output_path, pcd)
 
-        return pcd_path
+        _ui(f"Saved: {os.path.basename(output_path)}")
+
+        return output_path

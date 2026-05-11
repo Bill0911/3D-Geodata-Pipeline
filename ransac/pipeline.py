@@ -32,8 +32,45 @@ RANDOM_SEED = 35
 #     export PIPELINE_DEBUG=1     (or set PIPELINE_DEBUG=1 on Windows)
 _DEBUG = os.environ.get("PIPELINE_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
+# Per-storey log file handle. Opened by `process_single_storey` at the start
+# of a run, closed at the end. Process-local — each parallel storey worker
+# has its own copy. Both `_dprint` and `_ui` tee into it unconditionally
+# so the run folder always contains a complete trace, regardless of the
+# PIPELINE_DEBUG env var or whether stdout is being captured upstream.
+_LOG_FH = None
+
+def _set_log_file(path):
+    """Open a per-storey log file. Closes any previously opened one."""
+    global _LOG_FH
+    if _LOG_FH is not None:
+        try:
+            _LOG_FH.close()
+        except Exception:
+            pass
+        _LOG_FH = None
+    try:
+        _LOG_FH = open(path, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        _LOG_FH = None  # silently fall back if the path is unwritable
+
+def _close_log_file():
+    global _LOG_FH
+    if _LOG_FH is not None:
+        try:
+            _LOG_FH.close()
+        except Exception:
+            pass
+        _LOG_FH = None
+
 def _dprint(*args, **kwargs):
-    """Print only when PIPELINE_DEBUG is set. Use for inner-loop diagnostics."""
+    """Inner-loop diagnostic. Always written to the per-storey log file
+    (when one is open); also printed to stdout when PIPELINE_DEBUG is set.
+    """
+    if _LOG_FH is not None:
+        try:
+            print(*args, file=_LOG_FH, **{k: v for k, v in kwargs.items() if k != "file"})
+        except Exception:
+            pass
     if _DEBUG:
         print(*args, **kwargs)
 
@@ -45,8 +82,34 @@ def _dprint(*args, **kwargs):
 _UI_MARKER = "\x1eUI\x1e"
 
 def _ui(msg: str) -> None:
-    """Emit a reporter sub-bullet from inside a stage module."""
+    """Emit a reporter sub-bullet from inside a stage module.
+    Also tees the message into the per-storey log file with a `[ui]` tag.
+    """
+    if _LOG_FH is not None:
+        try:
+            print(f"[ui] {msg}", file=_LOG_FH)
+        except Exception:
+            pass
     print(f"{_UI_MARKER}{msg}", flush=True)
+
+
+class _StageTimer:
+    """Context-manager that records (stage_name, elapsed_seconds) into the
+    supplied list when the with-block exits.  Used by extract_walls to
+    produce the STAGE_TIME breakdown for performance dashboards (A4)."""
+    def __init__(self, name, sink):
+        self._name = name
+        self._sink = sink
+        self._t0 = None
+
+    def __enter__(self):
+        self._t0 = time.time()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        elapsed = time.time() - (self._t0 if self._t0 is not None else time.time())
+        self._sink.append((self._name, float(elapsed)))
+        return False  # don't suppress exceptions
 
 
 @dataclass
@@ -117,13 +180,55 @@ class PipelineConfig:
     roughness_min_points: int = 50     # skip walls with fewer points
     # ═════════════════════════════════════ #
 
+    # ═════ LAYER-STACKING FURNITURE FILTER ═════ #
+    # Fotsing 2024 (BTU Cottbus PhD, ch. 3.2): a real wall has points in nearly
+    # all horizontal layers from floor to ceiling; a cabinet has points only
+    # in the bottom layers (or only top, for ceiling-mounted units).  Slices
+    # the storey range into N layers and flags clusters whose layer-presence
+    # ratio is below `min_presence` AND whose missing layers are contiguous
+    # at the top — the cabinet pattern.  Sub-room walls under dropped ceilings
+    # are exempted via `find_local_ceiling()` lookup so the filter doesn't
+    # eat them.  Disabled by default — flip on per-scan and visually compare.
+    layer_stacking_enabled: bool = False
+    layer_stacking_n_layers: int = 10
+    layer_stacking_min_presence: float = 0.75      # ≥ 75 % of layers occupied
+    layer_stacking_min_layer_points: int = 3       # min points (absolute floor)
+    layer_stacking_min_cluster_points: int = 100   # skip very small clusters
+    # Density-aware layer presence — without this, an absolute threshold of 3
+    # pts/layer is too lenient for a counter cluster of 700+ pts that has
+    # 5–20 stray points pulled up by clustering noise (those few points are
+    # enough to "fill" every layer above the counter, making the cluster look
+    # full-column at 10/10 ratio). With density awareness on, a layer is
+    # occupied only if it has at least `max(min_layer_points,
+    # int(cluster_size * layer_stacking_density_ratio))` points — so a 700-pt
+    # cluster needs 28 pts/layer, not 3, and stragglers stop masking the
+    # cabinet pattern. Default ON.
+    layer_stacking_density_aware: bool = True
+    layer_stacking_density_ratio: float = 0.04
+    # Hollow / non-contiguous handling — kitchen counters mounted co-planar with
+    # the wall behind them produce non-contiguous layer patterns (counter mass
+    # near floor, real-wall mass higher up, gap in the middle). The original
+    # filter blanket-keeps all non-contiguous clusters as "uncertain occlusion
+    # noise". With `layer_stacking_split_hollow` enabled, the filter inspects
+    # the cluster's contiguous bottom-anchored block: if its top lies below the
+    # sub-room threshold (`min_storey_height` = 1.8 m above floor) and the
+    # block is at least `layer_stacking_hollow_min_block_layers` layers thick,
+    # the cluster is flagged as furniture. Catches counter-on-wall composites
+    # *and* counters with stray points pulled up by clustering noise. Known
+    # caveat: a real wall with a low/mid-height window (sill < 1.8 m, lintel
+    # > 1.8 m) has the same signature; if that case appears in our scans,
+    # set this back to False.
+    layer_stacking_split_hollow: bool = True
+    layer_stacking_hollow_min_block_layers: int = 2
+    # ═══════════════════════════════════════════════ #
+
     # ═════ 3D VOXEL STOREY DETECTION ═════ #
     voxel_size_storey: float = 0.05     # 5 cm voxels for storey separation
     min_empty_component_volume_m3: float = 5.0  # filters noise in empty space
     slab_dilation_voxels: int = 1       # thickens thin slabs to prevent leaking
 
 
-CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
+CONFIG = PipelineConfig(random_seed=RANDOM_SEED, layer_stacking_enabled=True)
 
 INLIER_NORMAL_ALIGNMENT = CONFIG.inlier_normal_alignment
 MIN_WALL_WIDTH = CONFIG.min_wall_width
@@ -594,6 +699,8 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
         _dprint(f"    Bin ~{azimuth_deg:>3d}°: {len(bin_indices):,} pts", end="")
 
         walls_in_bin = 0
+        # Performance instrumentation (A5): per-bin timing.
+        t_bin_start = time.time()
 
         for attempt in range(max_planes_per_bin):
             bin_pts = np.asarray(bin_cloud.points)
@@ -706,10 +813,11 @@ def detect_walls_normal_clustered(pcd_input, ransac_threshold, dbscan_eps,
 
             bin_cloud = outlier_cloud + non_wall_cloud + misaligned_cloud
 
+        bin_elapsed = time.time() - t_bin_start
         if walls_in_bin > 0:
-            _dprint(f" → {walls_in_bin} wall(s)")
+            _dprint(f" → {walls_in_bin} wall(s) [{bin_elapsed:.2f}s]")
         else:
-            _dprint(f" → 0 walls")
+            _dprint(f" → 0 walls [{bin_elapsed:.2f}s]")
 
     # Build remaining from unconsumed points
     remaining_indices = np.where(~consumed)[0]
@@ -727,9 +835,18 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
     """Iteratively recover remaining points that belong to detected walls."""
     remaining_points = np.asarray(remaining.points)
     if len(remaining_points) == 0:
+        # Performance instrumentation (B8): emit even when nothing to do, so
+        # downstream parsers see one summary line per call.
+        _dprint(f"    Iterative recovery: 0 iterations, 0 points reclaimed "
+                f"(remaining was empty)")
         return walls, remaining
 
     plane_threshold = ransac_threshold * 2.0
+    t_start = time.time()
+    n_walls_initial = len(walls)
+    total_recovered = 0
+    walls_touched = set()
+    iter_done = 0
 
     for iteration in range(max_iterations):
         remaining_points = np.asarray(remaining.points)
@@ -783,6 +900,10 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
                     np.where(recovery_mask)[0].tolist())
                 walls[wall_idx] = walls[wall_idx] + recovered_cloud
                 iteration_recovered += n_recovered
+                walls_touched.add(wall_idx)
+
+        iter_done = iteration + 1
+        total_recovered += int(iteration_recovered)
 
         if iteration_recovered == 0:
             break
@@ -795,6 +916,11 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
             remaining = o3d.geometry.PointCloud()
             break
 
+    # Performance instrumentation (B8): one summary per call.
+    _dprint(f"    Iterative recovery: {iter_done} iteration(s), "
+            f"{total_recovered:,} points reclaimed across "
+            f"{len(walls_touched)}/{n_walls_initial} walls "
+            f"in {time.time() - t_start:.2f}s")
     return walls, remaining
 
 
@@ -1282,6 +1408,267 @@ def filter_furniture_by_horizontal_cap(walls, wall_plane_models, rest_cloud,
     return cleaned_walls, cleaned_models, furniture
 
 
+def filter_furniture_by_layer_stacking(walls, wall_plane_models,
+                                       all_points, all_normals,
+                                       vertical_axis, height_min, height_range,
+                                       config):
+    """
+    Layer-stacking discriminator (Fotsing 2024, BTU Cottbus PhD, ch. 3.2):
+    a real wall's points span the full vertical extent of the storey;
+    a cabinet's points are confined to a contiguous floor-anchored
+    (or ceiling-anchored) layer band.
+
+    Slices the storey vertical range into N layers and counts in how many
+    layers the candidate cluster has presence.  A cluster failing the
+    `min_presence` ratio whose missing layers are contiguous at the TOP is
+    flagged as furniture (cabinet/counter).  Bottom-anchored gaps are left
+    to `filter_ceiling_fixtures`; scattered gaps are kept (uncertain).
+
+    Sub-room wall safety has two stages:
+      1. Short-circuit: clusters whose top is below
+         `height_min + min_storey_height` (1.8 m above floor by default)
+         can't be sub-room walls — flag immediately, no probe needed.
+         This catches counters, base cabinets, kneewalls.
+      2. For taller borderline clusters, probe for a HORIZONTAL-normal
+         local ceiling above the cluster top.  Plain `find_local_ceiling`
+         was failing here because the wall continuing UP behind a tall
+         cabinet provides plenty of "non-cluster, near top, wide spread"
+         points but those have VERTICAL normals — they're wall surface,
+         not ceiling.  Filtering candidates to |n_v| > 0.6 fixes it.
+
+    Complements `filter_furniture_by_horizontal_cap`: cap detection needs
+    positive cap points in REST; this filter needs only the cluster itself,
+    so it survives REST being drained.
+    """
+    if not getattr(config, "layer_stacking_enabled", False):
+        _dprint("    Layer-stacking filter: disabled (skipped)")
+        _ui("Layer-stacking filter: disabled")
+        return walls, wall_plane_models, o3d.geometry.PointCloud()
+
+    if len(walls) < 1:
+        return walls, wall_plane_models, o3d.geometry.PointCloud()
+
+    n = len(walls)
+    n_layers = config.layer_stacking_n_layers
+    min_presence = config.layer_stacking_min_presence
+    min_layer_pts = config.layer_stacking_min_layer_points
+    min_cluster_pts = config.layer_stacking_min_cluster_points
+
+    layer_edges = np.linspace(height_min, height_min + height_range,
+                              n_layers + 1)
+    is_furniture = [False] * n
+
+    if getattr(config, "layer_stacking_density_aware", False):
+        _dprint(f"    Layer-stacking density-aware: ON "
+                f"(threshold = max({min_layer_pts}, "
+                f"{getattr(config, 'layer_stacking_density_ratio', 0.04):.0%} × cluster size))")
+
+    for i in range(n):
+        pts = np.asarray(walls[i].points)
+        if len(pts) < min_cluster_pts:
+            continue
+
+        heights = pts[:, vertical_axis]
+        # Density-aware per-layer threshold: scales with cluster size so a
+        # handful of clustering-noise stragglers can't mark a layer occupied
+        # in a large counter cluster.  Falls back to the absolute floor for
+        # small clusters where 4 % would be < min_layer_pts.
+        if getattr(config, "layer_stacking_density_aware", False):
+            density_ratio = getattr(
+                config, "layer_stacking_density_ratio", 0.04)
+            effective_min_layer_pts = max(
+                min_layer_pts, int(len(pts) * density_ratio))
+        else:
+            effective_min_layer_pts = min_layer_pts
+
+        layer_present = np.zeros(n_layers, dtype=bool)
+        layer_counts = np.zeros(n_layers, dtype=int)
+        for L in range(n_layers):
+            in_layer = (heights >= layer_edges[L]) & (heights < layer_edges[L + 1])
+            c = int(np.sum(in_layer))
+            layer_counts[L] = c
+            layer_present[L] = c >= effective_min_layer_pts
+        # Top edge inclusive — points at the very ceiling go in the last layer
+        in_top = heights >= layer_edges[-1]
+        c_top = int(np.sum(in_top))
+        if c_top >= effective_min_layer_pts:
+            layer_present[-1] = True
+            layer_counts[-1] = max(layer_counts[-1], c_top)
+
+        n_present = int(np.sum(layer_present))
+        ratio = n_present / n_layers
+
+        if ratio >= min_presence:
+            continue
+
+        present_idx = np.where(layer_present)[0]
+        if len(present_idx) == 0:
+            continue
+        first_present = int(present_idx[0])
+        last_present = int(present_idx[-1])
+
+        present_block_contig = bool(np.all(
+            layer_present[first_present:last_present + 1]))
+        missing_at_top = (n_layers - 1) - last_present
+        # Visualisation of the layer pattern — kept in the log so future
+        # debugging doesn't need a separate diagnostic run.
+        pat = "".join("#" if x else "." for x in layer_present)
+
+        if not present_block_contig:
+            # Non-contiguous: classic "uncertain" used to mean "occlusion noise,
+            # keep". That blanket-keep let kitchen-island composites slip through
+            # (counter near floor + co-planar wall above + gap in the middle =
+            # 7/10 scattered presence → kept). With `layer_stacking_split_hollow`
+            # we examine the contiguous floor-anchored bottom block: if it tops
+            # out below the sub-room threshold and is at least
+            # `hollow_min_block_layers` thick, the cluster's primary mass is at
+            # counter level — flag as furniture.
+            split_hollow = getattr(config, "layer_stacking_split_hollow", False)
+            min_block = getattr(
+                config, "layer_stacking_hollow_min_block_layers", 2)
+
+            bot_run_end = first_present
+            while (bot_run_end + 1 < n_layers
+                   and layer_present[bot_run_end + 1]):
+                bot_run_end += 1
+            bot_block_layers = bot_run_end - first_present + 1
+            bot_block_top = float(layer_edges[bot_run_end + 1])
+            sub_room_top_threshold = height_min + config.min_storey_height
+
+            if (split_hollow
+                    and bot_block_layers >= min_block
+                    and bot_block_top < sub_room_top_threshold):
+                is_furniture[i] = True
+                _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                        f"({ratio:.2f}, pat={pat}), non-contiguous, bottom "
+                        f"block layers {first_present}-{bot_run_end} tops at "
+                        f"{bot_block_top:.2f} below {sub_room_top_threshold:.2f} "
+                        f"→ furniture (counter / cabinet w/ noise or composite)")
+                continue
+
+            _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                    f"({ratio:.2f}, pat={pat}), scattered missing "
+                    f"(bot block tops at {bot_block_top:.2f}) → kept (uncertain)")
+            continue
+
+        # Bottom-anchored gaps (cluster floats high, doesn't reach floor) —
+        # leave to filter_ceiling_fixtures, don't double-flag.
+        if first_present > 0 and last_present == n_layers - 1:
+            _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                    f"({ratio:.2f}, pat={pat}), missing bottom "
+                    f"{first_present} layers → kept (ceiling fixture territory)")
+            continue
+
+        # The cabinet pattern: bottom-anchored, missing top layers.
+        if missing_at_top <= 0:
+            continue
+
+        cluster_top = float(np.percentile(heights, 97))
+        cluster_bot = float(np.percentile(heights, 3))
+        cluster_span = cluster_top - cluster_bot
+
+        # Short-circuit: a cluster whose top is below `min_storey_height`
+        # above the floor cannot be a sub-room wall — counters, base
+        # cabinets, kneewalls.  Flag immediately, no local-ceiling probe.
+        sub_room_top_threshold = height_min + config.min_storey_height
+        if cluster_top < sub_room_top_threshold:
+            is_furniture[i] = True
+            _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                    f"({ratio:.2f}, pat={pat}), top={cluster_top:.2f} below "
+                    f"{sub_room_top_threshold:.2f} (min sub-room) "
+                    f"→ furniture (layer-stacking, short cluster)")
+            continue
+
+        # Sub-room wall probe for taller clusters: look for a HORIZONTAL
+        # surface (vertical normals) within `local_ceiling_height_tol`
+        # above the cluster top.  Filtering by normal direction is what
+        # distinguishes a true dropped ceiling from the wall continuing
+        # upward behind a tall cabinet.
+        #
+        # CRITICAL: the search band must NOT reach the actual ceiling
+        # (height_min + height_range), or the real ceiling's horizontal-
+        # normal points get picked up and the cluster gets falsely exempted.
+        # We clamp the upper search bound below the ceiling by
+        # `ceiling_exclusion_margin = 0.20 m`. If clamping leaves no room
+        # to search, the cluster is effectively reaching the ceiling and
+        # we don't run the probe — flag as furniture (a real wall reaching
+        # the ceiling would have passed the layer-presence check above).
+        local_ceil = None
+        ceiling_z = height_min + height_range
+        ceiling_exclusion_margin = 0.20
+        upper_search_bound = min(cluster_top + config.local_ceiling_height_tol,
+                                 ceiling_z - ceiling_exclusion_margin)
+
+        if (upper_search_bound > cluster_top
+                and all_points is not None and len(all_points) > 0
+                and all_normals is not None and len(all_normals) == len(all_points)
+                and getattr(config, "local_ceiling_enabled", True)):
+            horiz_axes = [j for j in range(3) if j != vertical_axis]
+            xy_pad = config.local_ceiling_xy_pad
+            h_tol = config.local_ceiling_height_tol
+            min_pts = config.local_ceiling_min_points
+            min_spread = config.local_ceiling_min_h_spread
+
+            cluster_xy_min = pts[:, horiz_axes].min(axis=0) - xy_pad
+            cluster_xy_max = pts[:, horiz_axes].max(axis=0) + xy_pad
+
+            in_xy = np.all((all_points[:, horiz_axes] >= cluster_xy_min) &
+                           (all_points[:, horiz_axes] <= cluster_xy_max), axis=1)
+            # Search band: from cluster_top - h_tol up to the clamped upper
+            # bound (never crosses the actual-ceiling exclusion margin).
+            near_top = (
+                (all_points[:, vertical_axis] >= cluster_top - h_tol) &
+                (all_points[:, vertical_axis] <= upper_search_bound))
+            horizontal_normal = np.abs(all_normals[:, vertical_axis]) > 0.6
+
+            cand_mask = in_xy & near_top & horizontal_normal
+            cand_pts = all_points[cand_mask]
+
+            if len(cand_pts) >= min_pts:
+                h_extent = float(np.ptp(cand_pts[:, horiz_axes], axis=0).max())
+                if h_extent >= min_spread:
+                    local_ceil = float(np.median(cand_pts[:, vertical_axis]))
+
+        if local_ceil is not None:
+            _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                    f"({ratio:.2f}, pat={pat}), missing top {missing_at_top} "
+                    f"layers BUT horizontal local ceiling at {local_ceil:.2f} "
+                    f"(top={cluster_top:.2f}, search<={upper_search_bound:.2f}, "
+                    f"actual ceiling={ceiling_z:.2f}) → kept (sub-room wall)")
+            continue
+
+        is_furniture[i] = True
+        _dprint(f"      Wall {i}: layer presence {n_present}/{n_layers} "
+                f"({ratio:.2f}, pat={pat}), missing top {missing_at_top} "
+                f"layers (top={cluster_top:.2f}, span={cluster_span:.2f}m, "
+                f"actual ceiling={ceiling_z:.2f}) → furniture (layer-stacking)")
+
+    cleaned_walls = []
+    cleaned_models = []
+    furniture = o3d.geometry.PointCloud()
+    n_removed = 0
+
+    for i in range(n):
+        if is_furniture[i]:
+            furniture += walls[i]
+            n_removed += 1
+        else:
+            cleaned_walls.append(walls[i])
+            cleaned_models.append(wall_plane_models[i])
+
+    n_furn_pts = len(np.asarray(furniture.points))
+    if n_removed > 0:
+        _dprint(f"    Layer-stacking filter: removed {n_removed} surfaces "
+                f"({n_furn_pts:,} pts)")
+        _ui(f"Layer-stacking filter: removed {n_removed} cluster(s), "
+            f"{n_furn_pts:,} pts ({n - n_removed} kept)")
+    else:
+        _dprint(f"    Layer-stacking filter: no furniture detected")
+        _ui(f"Layer-stacking filter: 0 removed, {n} kept")
+
+    return cleaned_walls, cleaned_models, furniture
+
+
 def filter_ceiling_fixtures(walls, wall_plane_models, vertical_axis,
                             height_min, height_range,
                             max_span_ratio=0.80):
@@ -1399,17 +1786,23 @@ def filter_non_planar_surfaces(walls, wall_plane_models, config):
         thickness = (np.percentile(signed_dists, 97) -
                      np.percentile(signed_dists, 3))
 
+        # Performance instrumentation (C6): emit a single line per wall in a
+        # parser-friendly key=value form so the full roughness distribution
+        # can be charted, not just rejected/borderline outliers.  Verticality
+        # = |plane_normal[VERTICAL_AXIS]| after unit-norm normalisation; near
+        # 0 for clean walls, > 0.1 indicates tilted detection.
+        verticality = abs(wall_plane_models[i][VERTICAL_AXIS]) / norm
         if roughness > max_roughness:
             is_non_planar[i] = True
-            _dprint(f"      Wall {i}: non-planar surface "
-                  f"(roughness={roughness:.3f}m > {max_roughness:.3f}m, "
-                  f"thickness={thickness:.3f}m, {len(pts):,} pts) → furniture")
+            verdict = "non_planar"
+        elif roughness > max_roughness * 0.7:
+            verdict = "borderline"
         else:
-            # Debug: show roughness for walls that pass
-            if roughness > max_roughness * 0.7:
-                _dprint(f"      Wall {i}: borderline roughness "
-                      f"({roughness:.3f}m, threshold={max_roughness:.3f}m, "
-                      f"{len(pts):,} pts)")
+            verdict = "planar"
+        _dprint(f"      WALL_ROUGHNESS wall={i} verdict={verdict} "
+                f"roughness={roughness:.4f}m thickness={thickness:.4f}m "
+                f"vertical={verticality:.3f} npts={len(pts)} "
+                f"threshold={max_roughness:.4f}m")
 
     cleaned_walls = []
     cleaned_models = []
@@ -2140,176 +2533,213 @@ def extract_walls(pcd_input, ransac_threshold, dbscan_eps,
 
     _ui("Detecting walls")
 
+    # Performance instrumentation (A4): per-stage wall-clock timing.  Each
+    # stage emits a parser-friendly STAGE_TIME line so a dashboard can show
+    # a stacked-bar breakdown of where extract_walls spends its budget.
+    _stage_times = []
+    def _stage(name):
+        return _StageTimer(name, _stage_times)
+
+    _t_extract_walls = time.time()
+
     # ── PASS 1: standard RANSAC (strict) ──
     _ui(f"  PASS 1: Strict ({height_span_strict * 100:.0f}%)")
-    walls_p1, models_p1, furn_p1, remaining = detect_walls_single_pass(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_strict, max_planes, min_plane_size,
-        num_iterations, seed_offset=100)
-    all_walls.extend(walls_p1)
-    all_wall_plane_models.extend(models_p1)
-    all_furniture.extend(furn_p1)
-    _dprint(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
+    with _stage("pass1_strict"):
+        walls_p1, models_p1, furn_p1, remaining = detect_walls_single_pass(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_strict, max_planes, min_plane_size,
+            num_iterations, seed_offset=100)
+        all_walls.extend(walls_p1)
+        all_wall_plane_models.extend(models_p1)
+        all_furniture.extend(furn_p1)
+        _dprint(f"    PASS 1 RESULTS: {len(walls_p1)} walls")
 
     _dprint(f"\n    --- FIRST RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_first"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # L-wall adjacency sweep
     _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (post pass 1) ---")
-    all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_medium,
-        edge_search_radius=0.40,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations)
+    with _stage("lwall_post_pass1"):
+        all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_medium,
+            edge_search_radius=0.40,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations)
 
     # ── PASS 2: normal-clustered (medium) ──
     _ui(f"  PASS 2: Normal-clustered medium ({height_span_medium * 100:.0f}%)")
-    walls_nc, models_nc, furn_nc, remaining = detect_walls_normal_clustered(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_medium,
-        max_planes_per_bin=5,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations,
-        bin_width_deg=15)
-    all_walls.extend(walls_nc)
-    all_wall_plane_models.extend(models_nc)
-    all_furniture.extend(furn_nc)
-    _dprint(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
+    with _stage("pass2_medium"):
+        walls_nc, models_nc, furn_nc, remaining = detect_walls_normal_clustered(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_medium,
+            max_planes_per_bin=5,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations,
+            bin_width_deg=15)
+        all_walls.extend(walls_nc)
+        all_wall_plane_models.extend(models_nc)
+        all_furniture.extend(furn_nc)
+        _dprint(f"    PASS 2 RESULTS: {len(walls_nc)} additional walls")
 
     _dprint(f"\n    --- SECOND RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_second"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # ── PASS 3: normal-clustered (relaxed) ──
     _ui(f"  PASS 3: Normal-clustered relaxed ({height_span_relaxed * 100:.0f}%)")
-    walls_nc2, models_nc2, furn_nc2, remaining = detect_walls_normal_clustered(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_relaxed,
-        max_planes_per_bin=3,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations,
-        bin_width_deg=15)
-    all_walls.extend(walls_nc2)
-    all_wall_plane_models.extend(models_nc2)
-    all_furniture.extend(furn_nc2)
-    _dprint(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
+    with _stage("pass3_relaxed"):
+        walls_nc2, models_nc2, furn_nc2, remaining = detect_walls_normal_clustered(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_relaxed,
+            max_planes_per_bin=3,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations,
+            bin_width_deg=15)
+        all_walls.extend(walls_nc2)
+        all_wall_plane_models.extend(models_nc2)
+        all_furniture.extend(furn_nc2)
+        _dprint(f"    PASS 3 RESULTS: {len(walls_nc2)} additional walls")
 
     _dprint(f"\n    --- THIRD RECOVERY ---")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius)
+    with _stage("recovery_third"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius)
 
     # Final L-wall adjacency
     _dprint(f"\n    --- L-WALL ADJACENCY SWEEP (final) ---")
-    all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range,
-        height_span_ratio=height_span_relaxed,
-        edge_search_radius=0.50,
-        min_plane_size=min_plane_size,
-        num_iterations=num_iterations)
+    with _stage("lwall_final"):
+        all_walls, all_wall_plane_models, remaining = detect_adjacent_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range,
+            height_span_ratio=height_span_relaxed,
+            edge_search_radius=0.50,
+            min_plane_size=min_plane_size,
+            num_iterations=num_iterations)
 
     # ── SMALL WALL RECOVERY ──
     if config.small_wall_recovery_enabled:
         _dprint(f"\n    --- SMALL WALL RECOVERY (≥{config.small_wall_height_span_ratio*100:.0f}% height, "
               f"≤{config.small_wall_max_thickness}m thick) ---")
-        sw_walls, sw_models, remaining = detect_small_walls(
-            remaining, ransac_threshold, dbscan_eps,
-            vertical_axis, height_min, height_range,
-            config)
-        all_walls.extend(sw_walls)
-        all_wall_plane_models.extend(sw_models)
+        with _stage("small_wall_recovery"):
+            sw_walls, sw_models, remaining = detect_small_walls(
+                remaining, ransac_threshold, dbscan_eps,
+                vertical_axis, height_min, height_range,
+                config)
+            all_walls.extend(sw_walls)
+            all_wall_plane_models.extend(sw_models)
 
-        if sw_walls:
-            # Recovery pass: reclaim nearby remaining points for new small walls
-            all_walls, remaining = recover_wall_points_iterative(
-                all_walls, all_wall_plane_models, remaining,
-                ransac_threshold, spatial_proximity_radius)
+            if sw_walls:
+                # Recovery pass: reclaim nearby remaining points for new small walls
+                all_walls, remaining = recover_wall_points_iterative(
+                    all_walls, all_wall_plane_models, remaining,
+                    ransac_threshold, spatial_proximity_radius)
 
     # ── SPATIAL CLUSTER RECOVERY ──
     if config.spatial_cluster_recovery_enabled:
         _dprint(f"\n    --- SPATIAL CLUSTER RECOVERY (DBSCAN → planarity check) ---")
-        sc_walls, sc_models, remaining = recover_wall_clusters(
-            remaining, ransac_threshold, vertical_axis,
-            height_min, height_range, config)
-        all_walls.extend(sc_walls)
-        all_wall_plane_models.extend(sc_models)
+        with _stage("spatial_cluster_recovery"):
+            sc_walls, sc_models, remaining = recover_wall_clusters(
+                remaining, ransac_threshold, vertical_axis,
+                height_min, height_range, config)
+            all_walls.extend(sc_walls)
+            all_wall_plane_models.extend(sc_models)
 
-        if sc_walls:
+            if sc_walls:
+                all_walls, remaining = recover_wall_points_iterative(
+                    all_walls, all_wall_plane_models, remaining,
+                    ransac_threshold, spatial_proximity_radius)
+
+    # ── WALL EXTRACTION FROM LARGE REST CLUSTERS ──
+    _dprint(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
+    with _stage("rest_cluster_walls"):
+        lrc_walls, lrc_models, remaining = extract_walls_from_rest_clusters(
+            remaining, ransac_threshold, dbscan_eps,
+            vertical_axis, height_min, height_range)
+        all_walls.extend(lrc_walls)
+        all_wall_plane_models.extend(lrc_models)
+
+        if lrc_walls:
             all_walls, remaining = recover_wall_points_iterative(
                 all_walls, all_wall_plane_models, remaining,
                 ransac_threshold, spatial_proximity_radius)
 
-    # ── WALL EXTRACTION FROM LARGE REST CLUSTERS ──
-    _dprint(f"\n    --- EXTRACTING WALLS FROM LARGE REST CLUSTERS ---")
-    lrc_walls, lrc_models, remaining = extract_walls_from_rest_clusters(
-        remaining, ransac_threshold, dbscan_eps,
-        vertical_axis, height_min, height_range)
-    all_walls.extend(lrc_walls)
-    all_wall_plane_models.extend(lrc_models)
-
-    if lrc_walls:
-        all_walls, remaining = recover_wall_points_iterative(
-            all_walls, all_wall_plane_models, remaining,
-            ransac_threshold, spatial_proximity_radius)
-
     # ── THICKNESS FILTER ──
     _dprint(f"\nTHICKNESS FILTER...")
-    all_walls, all_wall_plane_models, remaining = split_thick_walls(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, vertical_axis, height_min, height_range,
-        max_wall_thickness=0.25, min_plane_size=min_plane_size,
-        height_span_ratio=height_span_relaxed,
-        num_iterations=num_iterations)
+    with _stage("thickness_filter"):
+        all_walls, all_wall_plane_models, remaining = split_thick_walls(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, vertical_axis, height_min, height_range,
+            max_wall_thickness=0.25, min_plane_size=min_plane_size,
+            height_span_ratio=height_span_relaxed,
+            num_iterations=num_iterations)
 
     # ── FURNITURE EXTRACTION ──
     _dprint(f"\nEXTRACTING FURNITURE...")
-    all_walls, all_wall_plane_models, extracted_furniture = furniture_extraction(
-        all_walls, all_wall_plane_models, dbscan_eps * 0.7,
-        vertical_axis, height_min, height_range,
-        connectivity_radius=0.25,
-        min_furniture_size=800,
-        isolation_distance=0.35)
+    with _stage("furniture_extraction"):
+        all_walls, all_wall_plane_models, extracted_furniture = furniture_extraction(
+            all_walls, all_wall_plane_models, dbscan_eps * 0.7,
+            vertical_axis, height_min, height_range,
+            connectivity_radius=0.25,
+            min_furniture_size=800,
+            isolation_distance=0.35)
 
-    for furn_model, furn_cloud, furn_span in all_furniture:
-        remaining = remaining + furn_cloud
-    remaining = remaining + extracted_furniture
+        for furn_model, furn_cloud, furn_span in all_furniture:
+            remaining = remaining + furn_cloud
+        remaining = remaining + extracted_furniture
 
     # ── PARALLEL FURNITURE FILTER ──
     # Removes surfaces that are parallel to and close to a taller wall
     # (kitchen counters, cabinet fronts, shelves).
     _dprint(f"\nPARALLEL FURNITURE FILTER...")
-    all_walls, all_wall_plane_models, parallel_furniture = filter_parallel_furniture(
-        all_walls, all_wall_plane_models, vertical_axis,
-        height_min, height_range)
-    remaining = remaining + parallel_furniture
+    with _stage("parallel_filter"):
+        all_walls, all_wall_plane_models, parallel_furniture = filter_parallel_furniture(
+            all_walls, all_wall_plane_models, vertical_axis,
+            height_min, height_range)
+        remaining = remaining + parallel_furniture
 
     # ── SURFACE ROUGHNESS FILTER ──
     # Remove non-planar surfaces BEFORE final recovery so they don't
     # absorb additional nearby points.
     _dprint(f"\nSURFACE ROUGHNESS FILTER (pre-recovery)...")
-    all_walls, all_wall_plane_models, rough_furniture = filter_non_planar_surfaces(
-        all_walls, all_wall_plane_models, config)
-    remaining = remaining + rough_furniture
+    with _stage("roughness_filter_pre"):
+        all_walls, all_wall_plane_models, rough_furniture = filter_non_planar_surfaces(
+            all_walls, all_wall_plane_models, config)
+        remaining = remaining + rough_furniture
 
     # ── FINAL RECOVERY ──
     _dprint(f"\nFINAL RECOVERING...")
-    all_walls, remaining = recover_wall_points_iterative(
-        all_walls, all_wall_plane_models, remaining,
-        ransac_threshold, spatial_proximity_radius * 0.7,
-        max_iterations=3)
+    with _stage("recovery_final"):
+        all_walls, remaining = recover_wall_points_iterative(
+            all_walls, all_wall_plane_models, remaining,
+            ransac_threshold, spatial_proximity_radius * 0.7,
+            max_iterations=3)
 
     _dprint(f"\nTotal walls: {len(all_walls)}")
+
+    # Performance instrumentation (A4): emit a single block summarising the
+    # per-stage timing breakdown.  One STAGE_TIME line per stage, plus a
+    # summary line, all parser-friendly key=value.
+    extract_total = time.time() - _t_extract_walls
+    _dprint(f"\n    --- STAGE TIMINGS (extract_walls) ---")
+    for s_name, s_elapsed in _stage_times:
+        pct = (s_elapsed / extract_total * 100.0) if extract_total > 0 else 0.0
+        _dprint(f"    STAGE_TIME stage={s_name:<26s} seconds={s_elapsed:7.3f} "
+                f"pct={pct:5.1f}%")
+    _dprint(f"    STAGE_TIME stage={'extract_walls_total':<26s} "
+            f"seconds={extract_total:7.3f} pct=100.0%")
 
     final_walls = [(all_wall_plane_models[i], all_walls[i])
                    for i in range(len(all_walls))]
@@ -2340,6 +2770,27 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
 
     start_time = time.time()
     os.makedirs(run_folder, exist_ok=True)
+
+    # Layout-aware output dirs: new layout writes RANSAC artifacts under
+    # ``<run_folder>/stages/ransac/`` and the log under ``<run_folder>/logs/``;
+    # legacy layout keeps everything flat in ``run_folder``.
+    from pipeline_paths import stage_dir, logs_dir
+    ransac_out_dir = stage_dir(run_folder, "ransac")
+    log_dir = logs_dir(run_folder)
+
+    # Open per-storey log file. Captures every `_dprint` and `_ui` line
+    # regardless of PIPELINE_DEBUG. Lives at <log_dir>/ransac.log.
+    log_path = os.path.join(log_dir, "ransac.log")
+    _set_log_file(log_path)
+    if _LOG_FH is not None:
+        _LOG_FH.write(
+            f"# RANSAC pipeline log — {storey_label or 'single storey'}\n"
+            f"# Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"# Run folder: {run_folder}\n"
+            f"# Lines tagged [ui] are reporter sub-bullets; "
+            f"the rest are inner-loop diagnostics.\n"
+            f"{'=' * 70}\n"
+        )
 
     points = np.asarray(pcd.points)
     normals = np.asarray(pcd.normals)
@@ -2452,6 +2903,13 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     min_range_axis = min(ranges, key=ranges.get)
     VERTICAL_AXIS = {'X': 0, 'Y': 1, 'Z': 2}[min_range_axis]
     UP_VECTOR = np.array([1.0 if i == VERTICAL_AXIS else 0.0 for i in range(3)])
+    # Performance instrumentation (E6): surface the auto-detected vertical
+    # axis so dashboards can label per-storey orientation without inferring
+    # it from height bounds.
+    _ui(f"Vertical axis: {min_range_axis} "
+        f"(range={ranges[min_range_axis]:.2f} m, "
+        f"horizontal extents: "
+        f"{', '.join(f'{k}={v:.2f}m' for k, v in ranges.items() if k != min_range_axis)})")
 
     heights = points[:, VERTICAL_AXIS]
     HEIGHT_MIN = np.percentile(heights, 2)
@@ -2611,6 +3069,26 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         VERTICAL_AXIS, WALL_HEIGHT_MIN, WALL_HEIGHT_RANGE)
     post_furniture += cap_furn
 
+    # B2: Layer-stacking filter — Fotsing 2024 column-completeness test.
+    # Catches cabinets/counters that survived cap detection (REST drained
+    # of their cap points).  Uses the cluster's own vertical layer pattern
+    # against the storey range; short-circuits below `min_storey_height`
+    # and uses a horizontal-normal-aware local-ceiling probe above it
+    # (so the wall behind a tall cabinet doesn't masquerade as a ceiling).
+    # Disabled by default — enable via `layer_stacking_enabled`.
+    _dprint(f"\n{prefix}LAYER-STACKING FURNITURE FILTER...")
+    if config.layer_stacking_enabled:
+        all_points_for_layer = np.asarray(pcd.points)
+        all_normals_for_layer = np.asarray(pcd.normals)
+        all_clouds, all_models_list, stack_furn = filter_furniture_by_layer_stacking(
+            all_clouds, all_models_list,
+            all_points_for_layer, all_normals_for_layer,
+            VERTICAL_AXIS, WALL_HEIGHT_MIN, WALL_HEIGHT_RANGE, config)
+        post_furniture += stack_furn
+    else:
+        _dprint("    Layer-stacking filter: disabled (skipped)")
+        _ui("Layer-stacking filter: disabled")
+
     # C: Ceiling fixture filter — chandeliers, light rails, ducts
     _dprint(f"\n{prefix}CEILING FIXTURE FILTER...")
     all_clouds, all_models_list, fix_furn = filter_ceiling_fixtures(
@@ -2659,17 +3137,17 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
               f"= {wall_capture_rate:.1f}%")
         
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_floor.ply"), all_floors)
+        os.path.join(ransac_out_dir, f"{base_name}_floor.ply"), all_floors)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_ceiling.ply"), all_ceilings)
+        os.path.join(ransac_out_dir, f"{base_name}_ceiling.ply"), all_ceilings)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_walls.ply"), all_walls)
+        os.path.join(ransac_out_dir, f"{base_name}_walls.ply"), all_walls)
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_rest.ply"), rest)
+        os.path.join(ransac_out_dir, f"{base_name}_rest.ply"), rest)
 
     combined = all_floors + all_ceilings + all_walls + rest
     o3d.io.write_point_cloud(
-        os.path.join(run_folder, f"{base_name}_segmented.ply"), combined)
+        os.path.join(ransac_out_dir, f"{base_name}_segmented.ply"), combined)
 
     plane_data = {
         'floor_planes': [(p[0], len(np.asarray(p[1].points)))
@@ -2682,7 +3160,7 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
         'dbscan_eps': DBSCAN_EPS,
         'height_range': WALL_HEIGHT_RANGE
     }
-    np.save(os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+    np.save(os.path.join(ransac_out_dir, f"{base_name}_plane_models.npy"),
             plane_data, allow_pickle=True)
 
     elapsed = time.time() - start_time
@@ -2692,6 +3170,8 @@ def process_single_storey(pcd, run_folder, base_name, storey_label=""):
     _dprint(f"  Blue   = Walls")
     _dprint(f"  Gray   = REST (furniture)")
     _dprint(f"{prefix}Processing time: {elapsed:.1f}s")
+
+    _close_log_file()
 
     return {
         'run_folder': run_folder,

@@ -24,7 +24,7 @@ Takes the DBSCAN clustering output (cleaned walls, gap-filled structural surface
 **Entry point:** `run_room_segmentation(run_folder, base_name, config=None)` in `segmentation/region_growing.py`
 **Config:** `SegmentationConfig` dataclass in `segmentation/config.py` — pass `config=SegmentationConfig(...)` to override defaults, or `None` for defaults
 **Called from:** `run_pipeline.py` after DBSCAN clustering; the pipeline wraps this call in an interactive Yes/No Voronoi-toggle loop (see Architecture Notes)
-**Standalone:** the `if __name__ == "__main__":` block (line 1947) has hardcoded Windows paths — debug only
+**Standalone:** the `if __name__ == "__main__":` block (line 2198) has hardcoded Windows paths — debug only
 
 **Inputs (read by `_load_inputs`):**
 
@@ -47,15 +47,17 @@ Takes the DBSCAN clustering output (cleaned walls, gap-filled structural surface
 3. **Build 2D grids** — project floor + walls to horizontal plane; ceiling is deliberately **not** included in the envelope
 4. **Construct wall barriers** — `"morphological"` (default) or `"ransac_lines"`
 5. **Augment walls from REST** — detect full-height columns RANSAC missed, filter thick furniture blobs and wall-extension shelves
-6. **Flood-fill apartment interior** — seeded by dilated floor grid, through envelope minus walls
-7. **Floor+ceiling coverage filter** — remove cells farther than `floor_coverage_max_dist_m` from **any floor OR ceiling** point (ceiling is a reliable secondary signal since it's rarely occluded)
-8. **Ceiling-gap detection** — only if `ceiling_gap_enabled=True`; flags balcony / terrace barriers
-9. **Label connected components** (`connectivity=4` default)
-10. **Split rooms** — `"watershed"` OR bottleneck+Voronoi pipeline (both controlled together by `room_split_mode`)
-11. **Post-process** — fill internal holes per region, filter regions below `min_room_area_m2`
-12. **Compute areas** — alpha-shape preferred, grid fallback, convex-hull last resort
-13. **Exclude outdoor rooms** if `exclude_outdoor=True`
-14. **Save outputs** — `_rooms.json` + 3-panel `_room_map.png`
+6. **Remove floating wall fragments** (`_remove_floating_wall_fragments`, gated by `wall_floating_removal_enabled=True`) — strip wall-barrier components that are both **short** (bbox max dim < `wall_min_real_length_m=1.5 m`) AND **isolated** (no other wall within `wall_min_connection_radius_m=0.3 m`). Real walls are long or join other walls at corners; furniture/REST-noise stubs that float inside a room cause false splits and are deleted here.
+7. **Seal doorway gaps** (`_seal_doorway_gaps`, gated by `doorway_seal_enabled=True`) — find pairs of wall-segment endpoints that face each other across a doorway-size gap and draw a 1-cell barrier between them. Detects: endpoints (wall cells with exactly 1 4-conn wall neighbor); pair gap in `[doorway_seal_min_m=0.5, doorway_seal_max_m=1.4]`; anti-parallel wall directions (`|cos| ≥ doorway_seal_cos_thresh=0.95`); perpendicular ray cast from gap midpoint into both rooms must hit walls within `[doorway_seal_min_room_depth_m=1.0, doorway_seal_max_room_depth_m=7.0]` (rejects thin strips and open corridors). This runs **before flood-fill**, eliminating the need for post-hoc bottleneck splitting in most apartments.
+8. **Flood-fill apartment interior** — seeded by dilated **floor grid OR ceiling grid** (when ceiling exists), through envelope minus walls. Ceiling seeding is a recent addition: it lets the flood reach rooms whose floor points were occluded by furniture.
+9. **Floor+ceiling coverage filter** — remove cells farther than `floor_coverage_max_dist_m` from **any floor OR ceiling** point (ceiling is a reliable secondary signal since it's rarely occluded)
+10. **Ceiling-gap detection** — only if `ceiling_gap_enabled=True`; flags balcony / terrace barriers
+11. **Label connected components** (`connectivity=4` default)
+12. **Split rooms** — `"watershed"` (default) OR `"bottleneck"`+Voronoi pipeline (both controlled together by `room_split_mode`)
+13. **Post-process** — fill internal holes per region, filter regions below `min_room_area_m2`, drop thin Voronoi-strip artifacts narrower than `min_room_width_m=0.5 m`
+14. **Compute areas** — alpha-shape preferred, grid fallback, convex-hull last resort
+15. **Exclude outdoor rooms** if `exclude_outdoor=True`
+16. **Save outputs** — `_rooms.json` + 3-panel `_room_map.png`
 
 ## Grid Construction
 
@@ -138,12 +140,14 @@ apartment_interior = apartment_interior & structural_coverage
 
 ## Room Splitting
 
-Controlled by `room_split_mode`: `"watershed"` or `"bottleneck"` (default).
+Controlled by `room_split_mode`: `"watershed"` (default) or `"bottleneck"`.
 
-> **⚠ Default behavior**: `room_split_mode="bottleneck"` + `bottleneck_enabled=False` (the current defaults) means **no doorway splitting runs at all** — `_detect_bottlenecks` prints "Bottleneck detection: DISABLED" and returns unchanged. The only room-splitting that happens is Voronoi for oversized rooms (`voronoi_enabled=True`, `oversized_room_m2=50`). See "Effective defaults" below.
+> **⚠ Current defaults** (commit `cbf5c77` switched the default to watershed):
+> `room_split_mode="watershed"` · `bottleneck_enabled=False` · `voronoi_enabled=False`.
+> Doorway splitting comes from watershed; bottleneck and Voronoi paths are dormant by default. See "Effective defaults" below.
 
-### Approach A: `"watershed"`
-Distance-transform watershed with saddle filtering.
+### Approach A: `"watershed"` (default)
+Distance-transform watershed with saddle filtering, plus a 3D wall-plane veto.
 
 1. Distance transform from walls/barriers (metres per cell)
 2. Room seeds at local maxima; suppress peaks within `watershed_min_marker_dist_m = 0.8 m`
@@ -151,10 +155,11 @@ Distance-transform watershed with saddle filtering.
 4. **Saddle depth filtering** — merge regions connected by wide passages:
    - For each pair of adjacent regions, compute `saddle_depth` = max distance-transform value along their boundary
    - `ratio = saddle_depth / max_peak_depth`
-   - **Merge** if `saddle_depth > watershed_saddle_max_m` (0.6 m) OR `ratio > watershed_saddle_ratio` (0.35) → passage is wide, not a doorway
+   - **Merge** if `saddle_depth > watershed_saddle_max_m` (0.9 m) OR `ratio > watershed_saddle_ratio` (0.55) → passage is wide, not a doorway
    - **Keep boundary** otherwise (narrow = doorway)
    - Union-Find resolves transitive merges
-5. Filter regions smaller than `watershed_min_room_area_m2` (1.5 m²) into largest neighbor
+5. **3D saddle wall-plane veto** (`_saddle_on_wall_plane`, gated by `saddle_wall_check_enabled=True`) — for each candidate merge, project the deepest saddle cell to a 3D world position (mid-height between `saddle_wall_height_min_m=0.3` and `saddle_wall_height_max_m=2.5` above floor) and compute its distance to every RANSAC wall plane in `plane_models.npy`. If that distance is `< 2 × ransac_threshold`, the saddle sits *on* a wall plane (the wall was detected by RANSAC but the 2D barrier has a gap there) → the merge is treated as a doorway and **vetoed**. Genuine corridors / L-bends have their saddle in free air → distance is large → merge proceeds. This eliminates the saddle-threshold ambiguity between doorways and L-bends.
+6. Filter regions smaller than `watershed_min_room_area_m2` (1.5 m²) into largest neighbor
 
 ### Approach B: `"bottleneck"` + Voronoi oversized-split (default)
 Two-phase pipeline, both phases gated by their own flag:
@@ -178,13 +183,14 @@ Two-phase pipeline, both phases gated by their own flag:
 - No doorway validation — arbitrary boundaries are acceptable here because the alternative is a single oversized room
 
 ### Effective defaults (current config)
-With `room_split_mode="bottleneck"`, `bottleneck_enabled=False`, `voronoi_enabled=True`:
+With `room_split_mode="watershed"`, `bottleneck_enabled=False`, `voronoi_enabled=False`:
 
-- **Phase 1 is disabled** → no doorway-based splits
-- **Phase 2 runs** → oversized rooms (>50 m²) get Voronoi-split
-- Apartments where all rooms are <50 m² end up as **one region per flood-fill component** (unless wall barriers already separate them)
+- **Watershed runs** → doorway splits come from saddle filtering + 3D wall-plane veto
+- **Bottleneck Phase 1 is dormant** (only used if `room_split_mode="bottleneck"`)
+- **Voronoi Phase 2 is dormant** → oversized rooms are NOT auto-split unless the user toggles `voronoi_enabled=True` via the pipeline Yes/No prompt
+- The vast majority of doorway separation now happens **before flood-fill** (steps 6–7 above: floating-wall removal + doorway gap sealing); watershed is the cleanup splitter for cases those don't catch
 
-To enable doorway splitting, set **both** `room_split_mode="bottleneck"` AND `bottleneck_enabled=True`. Or switch to `room_split_mode="watershed"`.
+To switch to bottleneck mode, set **both** `room_split_mode="bottleneck"` AND `bottleneck_enabled=True`. To enable Voronoi, flip `voronoi_enabled=True` (or use the pipeline toggle).
 
 ## Area Computation
 
@@ -222,13 +228,23 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
 |-----------|---------|---------|
 | **Room filtering** | | |
 | `min_room_area_m2` | 0.5 | Discard regions smaller than this |
+| `min_room_width_m` | 0.5 | Discard thin-strip Voronoi artifacts (room must be at least this wide in shorter bbox dim) |
 | **Wall barrier morphology (4-connectivity)** | | |
 | `wall_closing_iters` | 2 | Bridges gaps ~4 cells; 3 closes doorways |
 | `wall_erosion_iters` | 1 | Re-opens gaps to keep doorways passable |
 | `connectivity` | 4 | 4 or 8 for region labeling |
 | **Structural envelope (8-connectivity)** | | |
 | `envelope_closing_iters` | 5 | Seals the building outline |
-| `floor_seed_dilation` | 3 | Grow floor seed to reach all rooms |
+| `floor_seed_dilation` | 3 | Grow floor (and ceiling) seed to reach all rooms |
+| **Floating wall fragment removal** | | |
+| `wall_floating_removal_enabled` | True | Strip ghost-wall stubs that are short AND isolated |
+| `wall_min_real_length_m` | 1.5 | Bbox max dim below which a fragment is "short" |
+| `wall_min_connection_radius_m` | 0.3 | Other-wall search radius — within → "connected" → kept |
+| **Doorway gap sealing (pre-flood-fill)** | | |
+| `doorway_seal_enabled` | True | Draw 1-cell barriers across endpoint pairs that face each other |
+| `doorway_seal_min_m` / `doorway_seal_max_m` | 0.5 / 1.4 | Gap range that qualifies as a doorway |
+| `doorway_seal_cos_thresh` | 0.95 | How anti-parallel the two endpoint wall directions must be |
+| `doorway_seal_min_room_depth_m` / `doorway_seal_max_room_depth_m` | 1.0 / 7.0 | Perpendicular ray cast from gap midpoint must hit walls in this range on both sides |
 | **Floor/ceiling coverage constraint** | | |
 | `floor_coverage_max_dist_m` | 0.5 | Remove interior cells farther than this from floor/ceiling; 0 = disabled |
 | **REST wall augmentation** | | |
@@ -240,11 +256,11 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
 | **Bottleneck detection** | | |
 | `bottleneck_enabled` | **False** | Disabled: L-shaped rooms were falsely split at the elbow |
 | `bottleneck_min_width_m` | 0.5 | Narrowest passage to consider |
-| `bottleneck_max_width_m` | 1.2 | Widest doorway to split on |
+| `bottleneck_max_width_m` | 2.0 | Widest doorway to split on |
 | `bottleneck_wall_search_m` | 0.3 | Search radius for flanking walls |
 | `bottleneck_max_aspect_ratio` | 6.0 | Reject elongated necks (corners); doorways ~9:1, corners ~1:1 |
 | **Voronoi fallback** | | |
-| `voronoi_enabled` | **True** | Splits oversized rooms; toggleable via pipeline Yes/No prompt |
+| `voronoi_enabled` | **False** | Off by default (arbitrary boundaries hurt accuracy across scan types); toggleable via pipeline Yes/No prompt |
 | `oversized_room_m2` | 50.0 | Trigger threshold |
 | `voronoi_max_erosion` | 15 | Max erosion iterations to find fragments |
 | **Wall barrier mode** | | |
@@ -256,14 +272,17 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
 | `wall_line_min_length_m` | 0.3 | Discard short segments |
 | `wall_gap_close_max_m` | 0.5 | Close gaps smaller than this |
 | `wall_gap_doorway_min_m` | 0.5 | Min gap for doorway classification |
-| `wall_gap_doorway_max_m` | 1.2 | Max gap for doorway |
+| `wall_gap_doorway_max_m` | 2.0 | Max gap for doorway |
 | **Room splitting mode** | | |
-| `room_split_mode` | `"bottleneck"` | `"bottleneck"` or `"watershed"` (and see warning above about the flag interaction) |
+| `room_split_mode` | **`"watershed"`** | `"watershed"` (default) or `"bottleneck"`. Switched in commit `cbf5c77` |
 | **Watershed parameters** | | |
-| `watershed_saddle_max_m` | 0.6 | Max distance-transform at boundary |
-| `watershed_saddle_ratio` | 0.35 | Max saddle/peak ratio to keep boundary |
+| `watershed_saddle_max_m` | 0.9 | Max distance-transform at boundary (raised from 0.6 to keep rooms separate through ≤1.8 m passages) |
+| `watershed_saddle_ratio` | 0.55 | Max saddle/peak ratio to keep boundary |
 | `watershed_min_marker_dist_m` | 0.8 | Suppress nearby distance-transform peaks |
 | `watershed_min_room_area_m2` | 1.5 | Merge tiny watershed regions |
+| **3D saddle wall-plane veto** | | |
+| `saddle_wall_check_enabled` | True | Veto watershed merges whose deepest saddle sits *on* a RANSAC wall plane — eliminates the doorway-vs-L-bend ambiguity |
+| `saddle_wall_height_min_m` / `saddle_wall_height_max_m` | 0.3 / 2.5 | Vertical sampling band (m above floor) used when projecting the saddle to 3D |
 
 ## Output Files
 
@@ -307,7 +326,7 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
 - First check: are you on the effective defaults? `bottleneck_enabled=False` means no doorway splits. Switch to `room_split_mode="watershed"` OR set `bottleneck_enabled=True`
 - Verify REST wall augmentation picked up the missing wall: look for the "REST wall augmentation: N new wall barrier cells added" line in stdout
 - Try `wall_barrier_mode="ransac_lines"` — cleaner 1-cell barriers than morphological
-- For watershed: if the passage between rooms is wide (saddle > 0.6 m), it gets merged. Lower `watershed_saddle_max_m` (0.6 → 0.4) or `watershed_saddle_ratio` (0.35 → 0.25)
+- For watershed: if the passage between rooms is wide (saddle > 0.9 m), it gets merged. Lower `watershed_saddle_max_m` (0.9 → 0.6) or `watershed_saddle_ratio` (0.55 → 0.35). Also confirm `saddle_wall_check_enabled=True` — if the missing wall was detected by RANSAC the 3D veto will keep the rooms split even when the 2D saddle is wide.
 
 ### Symptom — One room is split into many small pieces
 **Cause:** Wall barrier is over-closing, or bottleneck erosion is finding phantom necks.
@@ -372,15 +391,11 @@ After each storey's Region Growing completes, the room map PNG opens in the OS i
 - `_structural_filled.ply` comes from DBSCAN's Phase 2 gap filling — its color encoding (green = floor) is what lets us separate the floor slice from the rest.
 - `_rest.ply` / `_rest_clustered.ply`: either is acceptable input; colors are stripped before use.
 
-### Default behavior is "Voronoi-only splitting"
-With the shipped defaults (`bottleneck_enabled=False`, `voronoi_enabled=True`, `room_split_mode="bottleneck"`), the only room-splitting that actually runs is Voronoi on rooms >50 m². Doorway splitting is dormant unless explicitly re-enabled. This was a deliberate trade-off because bottleneck detection was splitting L-shaped rooms at the elbow — a common false positive. The watershed mode is the more actively-developed alternative if you need doorway-based splits.
+### Default behavior is "watershed splitting + pre-flood-fill doorway sealing"
+With the shipped defaults (`room_split_mode="watershed"`, `bottleneck_enabled=False`, `voronoi_enabled=False`), most doorway separation now happens *before* flood-fill via two new steps: floating-wall-fragment removal and `_seal_doorway_gaps`. Watershed is the cleanup splitter for whatever survives, with the 3D saddle wall-plane veto as the disambiguator between true doorways and L-bend corners. Bottleneck and Voronoi are kept as opt-in fallbacks.
 
-### Stale comment in `config.py`
-Line 47 currently reads:
-```python
-voronoi_enabled: bool = True    # disabled: arbitrary boundaries hurt accuracy
-```
-The value is `True` but the comment says "disabled". The comment is stale and should be rewritten to reflect current behavior (e.g. "enabled as default; splits rooms >50 m²; toggleable via run_pipeline.py prompt"). Similarly, line 61 (`wall_gap_doorway_max_m`) is missing its trailing `#` comment while nearby fields have one.
+### CLAUDE.md may lag config.py
+The "Critical Defaults to Know" section in `CLAUDE.md` was last touched before commit `cbf5c77`. It still says `room_split_mode="bottleneck"`, `bottleneck_enabled=True`, `voronoi_enabled=False` — only the last is currently true. Trust `segmentation/config.py` over CLAUDE.md when they disagree.
 
 ### Vertical axis detection is raw min/max
 Unlike the clustering stage (which uses 2nd/98th percentiles), this stage uses raw `max() - min()` per axis to pick vertical. Can be sensitive to outlier points in `_floor.ply` / `_walls_cleaned.ply`. If your coordinate system produces an unexpected vertical axis, check for spurious far-away points in the inputs.

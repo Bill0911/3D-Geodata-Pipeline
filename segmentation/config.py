@@ -80,10 +80,19 @@ class SegmentationConfig:
     room_split_mode: str = "watershed"
 
     # ── Watershed parameters ──
-    # saddle_max = 0.9 m: keep rooms separate through passages up to 1.8 m wide
-    # (covers RANSAC-inflated doorway gaps).  saddle_ratio = 0.55 prevents
-    # merging small rooms whose doorway saddle is proportionally deep.
-    watershed_saddle_max_m: float = 0.9
+    # peak_min_depth: minimum distance-transform value (m) for a cell to seed
+    #   a watershed marker.  Drives the SMALLEST detectable room: a room must
+    #   be at least 2 × this wide for its centre to qualify as a peak.  0.4 m
+    #   → catches rooms ≥ 0.8 m wide (essentially everything realistic).
+    # saddle_max: max distance-transform at boundary BETWEEN two regions before
+    #   they get merged.  0.7 m keeps rooms separate through passages up to
+    #   1.4 m wide (residential-doorway upper bound); deeper saddles indicate
+    #   open hallways/archways and force a merge.  saddle_ratio = 0.55
+    #   prevents merging small rooms whose doorway saddle is proportionally
+    #   deep.  These are independent of peak_min_depth: peak controls how many
+    #   seeds we get; saddle controls which seeds get merged back together.
+    watershed_peak_min_depth_m: float = 0.4
+    watershed_saddle_max_m: float = 0.7
     watershed_saddle_ratio: float = 0.55
     watershed_min_marker_dist_m: float = 0.8
     watershed_min_room_area_m2: float = 1.5
@@ -103,3 +112,61 @@ class SegmentationConfig:
     # large → merge is allowed.
     saddle_wall_height_min_m: float = 0.3   # lower bound of vertical sampling band (m above floor)
     saddle_wall_height_max_m: float = 2.5   # upper bound of vertical sampling band
+
+    # ── No-wall-evidence merge (inverse of saddle wall-plane veto) ──
+    # Watershed creates region boundaries even where no real wall exists
+    # (the equidistant line between two distance-transform peaks).  When the
+    # MINIMUM distance from any boundary cell to any RANSAC wall plane is
+    # greater than (no_wall_merge_factor × ransac_threshold), there is no
+    # wall anywhere along the boundary → the two regions are physically the
+    # same room, force-merge them.  3.0 × threshold ≈ 0.12 m is generous
+    # enough that even a partially-detected wall keeps regions separate, but
+    # tight enough that fictional diagonal cuts through open space collapse.
+    watershed_no_wall_merge_factor: float = 3.0
+
+    # ── Strict wall-mask policy ──
+    # When True, a watershed boundary is KEPT only if a sufficient fraction of
+    # its cells run *along* the rasterized wall mask (i.e. close to actual
+    # detected wall cells in 2D), not just close to the infinite extension of
+    # any RANSAC plane equation.  Eliminates "fictional" splits that slice a
+    # single room in two because watershed found two distance-transform peaks
+    # inside it.
+    # Trade-off: any doorway whose wall was missed by RANSAC AND not caught by
+    # _seal_doorway_gaps will now collapse the two rooms into one.  Disable to
+    # restore the legacy saddle-width-driven decision.
+    watershed_require_wall_plane_for_split: bool = True
+    # A boundary cell counts as "on wall" if its 2D distance to the nearest
+    # wall_barrier cell is ≤ this value (metres).  Default 0.4 m comfortably
+    # covers a typical 0.8 m doorway (centre of door is 0.4 m from each jamb).
+    watershed_strict_wall_dist_m: float = 0.4
+    # Minimum fraction of boundary cells that must satisfy the above for the
+    # boundary to be kept.  Doorway boundaries are short and run between two
+    # close jambs → ~all cells qualify.  Fictional cuts across an open room
+    # have only their endpoints near walls → fraction is small → boundary is
+    # discarded.
+    watershed_strict_min_fraction: float = 0.5
+    # ── Strict-mode wall-direction test (informational + force-merge) ──
+    # At each boundary endpoint, walk this many metres OUTWARD along the
+    # boundary's principal axis and count wall_barrier cells in the window.
+    # A doorway's surrounding wall runs PARALLEL to the boundary direction
+    # and extends along it for many cells → fraction ≈ 100%.  A corridor
+    # cut's walls run PERPENDICULAR to the boundary direction and only
+    # intersect the ahead window for their THICKNESS (~3 cells after
+    # morphological closing) → fraction stays well below 100%.
+    # 0.50 m ≈ 7 cells at grid_res=0.07 m, well past rasterised wall
+    # thickness while short enough that nearby adjacent-room walls don't
+    # accidentally land in the window.
+    watershed_wall_ahead_m: float = 0.50
+
+    # ── Force-merge thresholds (combined-evidence gate) ──
+    # The wall-direction test alone is too aggressive on missed-doorway
+    # rooms (it merges them into the hallway when their RANSAC walls were
+    # not detected).  A boundary is force-merged ONLY when BOTH:
+    #     saddle_depth > watershed_force_merge_saddle_m  (wide passage)
+    #   AND
+    #     dir_frac     < watershed_force_merge_dir_max   (no wall along
+    #                                                     boundary axis)
+    # Tight constrictions (small saddle) are protected as likely real
+    # doorways even when their surrounding walls were missed upstream.
+    watershed_force_merge_saddle_m: float = 0.30
+    watershed_force_merge_dir_max: float = 0.50

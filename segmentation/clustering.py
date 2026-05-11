@@ -49,6 +49,13 @@ DOOR_MIN_HEIGHT_RATIO = 0.55
 # Ceiling-hung infrastructure detection
 CEILING_INFRA_MIN_BOTTOM_RATIO = 0.40
 
+# Wall-attached furniture (Filter A): a cluster that reaches the floor and is
+# tall enough to look wall-like is reclaimed as furniture if its top is more
+# than this many metres below the ceiling. Catches counter-backs (~0.9 m tall)
+# and lower/mid cabinets without affecting full-height walls or half-walls
+# whose top sits close to the ceiling.
+FURNITURE_MIN_CEILING_GAP = 0.40
+
 # Oversized cluster splitting
 REFINEMENT_EPS_FACTOR = 0.7
 REFINEMENT_MIN_POINTS = 5
@@ -186,16 +193,24 @@ def classify_cluster(points, vertical_axis, height_min, height_max, height_range
     is_thin_slab = thickness < 0.12
     thin_axis_is_horizontal = thin_axis_vertical_component < 0.40
 
+    # Filter C — wall-attached furniture safeguards. Two characteristics
+    # distinguish furniture from real walls in REST:
+    #   • partial-height: top sits well below ceiling (counter-backs, uppers)
+    #   • cabinet-thick: bottom-to-top thickness exceeds typical wall depth
+    gap_to_ceiling = (height_min + height_range) - top
+    is_partial_height = (not reaches_ceiling) and (gap_to_ceiling > FURNITURE_MIN_CEILING_GAP)
+    is_wall_thickness = thickness <= 0.30
+
     if is_planar and is_tall and is_thin_slab and thin_axis_is_horizontal:
         return 'door_or_wall', (f"planar({planarity:.2f}) tall({h_span:.2f}m) "
                                 f"thin({thickness:.3f}m) horiz_normal")
 
-    if is_tall and near_wall_plane and is_planar:
+    if is_tall and near_wall_plane and is_planar and not is_partial_height:
         return 'door_or_wall', (f"tall({h_span:.2f}m) near_wall_plane "
                                 f"planar({planarity:.2f})")
 
     if grounded and reaches_ceiling and h_span > height_range * 0.55:
-        if is_planar or is_thin_slab:
+        if (is_planar or is_thin_slab) and is_wall_thickness:
             return 'door_or_wall', (f"full_height({h_span:.2f}m) grounded+ceiling "
                                     f"planar({planarity:.2f}) thin({thickness:.3f}m)")
 
@@ -545,17 +560,23 @@ def run_clustering(run_folder, base_name, visualize=True):
     dict
         Summary: n_structural, n_furniture, n_fill, run_folder, base_name.
     """
-    rest = load_point_cloud(os.path.join(run_folder, f"{base_name}_rest.ply"))
-    floor_pcd = load_point_cloud(os.path.join(run_folder, f"{base_name}_floor.ply"))
+    # Layout-aware dirs: new layout reads from <run>/stages/ransac/ and
+    # writes into <run>/stages/clustering/; legacy keeps everything flat.
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering")
 
-    ceiling_path = os.path.join(run_folder, f"{base_name}_ceiling.ply")
+    rest = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_rest.ply"))
+    floor_pcd = load_point_cloud(os.path.join(ransac_dir, f"{base_name}_floor.ply"))
+
+    ceiling_path = os.path.join(ransac_dir, f"{base_name}_ceiling.ply")
     if os.path.isfile(ceiling_path):
         ceiling_pcd = load_point_cloud(ceiling_path)
     else:
         ceiling_pcd = o3d.geometry.PointCloud()
         _dprint(f"  WARNING: ceiling.ply not found — using empty ceiling")
 
-    walls_path = os.path.join(run_folder, f"{base_name}_walls.ply")
+    walls_path = os.path.join(ransac_dir, f"{base_name}_walls.ply")
     if os.path.isfile(walls_path):
         walls_pcd = load_point_cloud(walls_path)
     else:
@@ -568,7 +589,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Walls points:   {len(walls_pcd.points):,}")
 
     plane_data = np.load(
-        os.path.join(run_folder, f"{base_name}_plane_models.npy"),
+        os.path.join(ransac_dir, f"{base_name}_plane_models.npy"),
         allow_pickle=True
     ).item()
 
@@ -628,6 +649,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         n_reclaimed_clusters = 0
         n_doors_removed = 0
         n_ceiling_infra = 0
+        n_partial_height = 0
 
         min_height_span = HEIGHT_RANGE * WALL_RECLAIM_HEIGHT_RATIO
 
@@ -669,6 +691,15 @@ def run_clustering(run_folder, base_name, visualize=True):
                 )
                 is_ceiling_infra = ceiling_only and bottom_above_floor
 
+                # Filter A — partial-height furniture (counter-backs, lower/mid
+                # cabinets). Touches the floor and is tall enough to look
+                # wall-like, but its top sits well below the ceiling.
+                gap_to_ceiling = (HEIGHT_MIN + HEIGHT_RANGE) - cluster_h_max
+                is_partial_height = (
+                    not reaches_ceiling
+                    and gap_to_ceiling > FURNITURE_MIN_CEILING_GAP
+                )
+
                 if is_door_panel:
                     door_removed_indices.extend(cluster_indices.tolist())
                     n_doors_removed += 1
@@ -683,6 +714,13 @@ def run_clustering(run_folder, base_name, visualize=True):
                           f"h={cluster_h_span:.2f}m, bottom={cluster_h_min:.2f}, "
                           f"footprint={footprint:.3f}m² ({hs0:.2f}×{hs1:.2f}m) "
                           f"→ removed as ceiling infrastructure")
+                elif is_partial_height:
+                    reclaim_as_furniture_indices.extend(cluster_indices.tolist())
+                    n_partial_height += 1
+                    _dprint(f"  [PARTIAL] Wall cluster {label}: {len(cluster_pts)} pts, "
+                          f"h={cluster_h_span:.2f}m, top={cluster_h_max:.2f}, "
+                          f"gap_to_ceiling={gap_to_ceiling:.2f}m "
+                          f"→ reclaimed as wall-attached furniture")
                 else:
                     keep_as_wall_indices.extend(cluster_indices.tolist())
             else:
@@ -698,14 +736,14 @@ def run_clustering(run_folder, base_name, visualize=True):
 
         if n_doors_removed > 0:
             doors_pcd = walls_pcd.select_by_index(door_removed_indices)
-            doors_path = os.path.join(run_folder, f"{base_name}_doors_removed.ply")
+            doors_path = os.path.join(cluster_dir, f"{base_name}_doors_removed.ply")
             o3d.io.write_point_cloud(doors_path, doors_pcd)
             _dprint(f"  Removed {n_doors_removed} door panel(s) "
                   f"({len(door_removed_indices):,} pts) → saved to {doors_path}")
 
         if n_ceiling_infra > 0:
             infra_pcd = walls_pcd.select_by_index(ceiling_infra_indices)
-            infra_path = os.path.join(run_folder, f"{base_name}_ceiling_infra_removed.ply")
+            infra_path = os.path.join(cluster_dir, f"{base_name}_ceiling_infra_removed.ply")
             o3d.io.write_point_cloud(infra_path, infra_pcd)
             _dprint(f"  Removed {n_ceiling_infra} ceiling infrastructure cluster(s) "
                   f"({len(ceiling_infra_indices):,} pts) → saved to {infra_path}")
@@ -723,8 +761,13 @@ def run_clustering(run_folder, base_name, visualize=True):
             n_reclaimed = 0
             n_doors_removed = 0
             n_ceiling_infra = 0
+            n_partial_height = 0
         else:
             _dprint(f"  No furniture reclaimed from walls")
+
+        if n_partial_height > 0:
+            print(f"[Filter A] Reclaimed {n_partial_height} partial-height "
+                  f"cluster(s) as wall-attached furniture")
     else:
         _dprint("  Skipping — insufficient wall points")
 
@@ -954,7 +997,7 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Furniture to remove: {n_furniture_points:,} points "
           f"({n_furniture} clusters)")
 
-    classification_report_path = os.path.join(run_folder, f"{base_name}_classification.npy")
+    classification_report_path = os.path.join(cluster_dir, f"{base_name}_classification.npy")
     np.save(classification_report_path, classification_results, allow_pickle=True)
     _dprint(f"  Saved: {classification_report_path}")
 
@@ -976,20 +1019,20 @@ def run_clustering(run_folder, base_name, visualize=True):
 
     _ui("Result")
 
-    clustered_rest_path = os.path.join(run_folder, f"{base_name}_rest_clustered.ply")
+    clustered_rest_path = os.path.join(cluster_dir, f"{base_name}_rest_clustered.ply")
     o3d.io.write_point_cloud(clustered_rest_path, rest)
 
     if n_noise > 0:
-        noise_path = os.path.join(run_folder, f"{base_name}_noise.ply")
+        noise_path = os.path.join(cluster_dir, f"{base_name}_noise.ply")
         o3d.io.write_point_cloud(noise_path, noise_cloud)
 
-    cleaned_walls_path = os.path.join(run_folder, f"{base_name}_walls_cleaned.ply")
+    cleaned_walls_path = os.path.join(cluster_dir, f"{base_name}_walls_cleaned.ply")
     o3d.io.write_point_cloud(cleaned_walls_path, walls_pcd)
 
-    labels_path = os.path.join(run_folder, f"{base_name}_cluster_labels.npy")
+    labels_path = os.path.join(cluster_dir, f"{base_name}_cluster_labels.npy")
     np.save(labels_path, labels)
 
-    full_scene_path = os.path.join(run_folder, f"{base_name}_full_segmented.ply")
+    full_scene_path = os.path.join(cluster_dir, f"{base_name}_full_segmented.ply")
     full_scene = floor_pcd + ceiling_pcd + walls_pcd + rest
     o3d.io.write_point_cloud(full_scene_path, full_scene)
 
@@ -1015,17 +1058,17 @@ def run_clustering(run_folder, base_name, visualize=True):
     _dprint(f"  Noise discarded:        {n_classified_noise + n_noise:,}")
     _dprint(f"  Kept as structural:     {n_reclaimed_structural:,} ({n_keep_structural} unclassified clusters)")
 
-    structural_clean_path = os.path.join(run_folder, f"{base_name}_structural_clean.ply")
+    structural_clean_path = os.path.join(cluster_dir, f"{base_name}_structural_clean.ply")
     o3d.io.write_point_cloud(structural_clean_path, structural_clean)
     _dprint(f"\n  Saved: {structural_clean_path}")
 
     furniture_cloud = rest_furniture_only
-    furniture_path = os.path.join(run_folder, f"{base_name}_furniture_removed.ply")
+    furniture_path = os.path.join(cluster_dir, f"{base_name}_furniture_removed.ply")
     o3d.io.write_point_cloud(furniture_path, furniture_cloud)
     _dprint(f"  Saved: {furniture_path}")
 
     if n_reclaimed_to_walls > 0:
-        reclaimed_path = os.path.join(run_folder, f"{base_name}_reclaimed_doors_walls.ply")
+        reclaimed_path = os.path.join(cluster_dir, f"{base_name}_reclaimed_doors_walls.ply")
         o3d.io.write_point_cloud(reclaimed_path, reclaim_to_walls)
         _dprint(f"  Saved: {reclaimed_path}")
 
@@ -1170,7 +1213,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         fill_pcd.points = o3d.utility.Vector3dVector(fill_combined_pts)
         fill_pcd.colors = o3d.utility.Vector3dVector(fill_combined_colors)
 
-        fill_only_path = os.path.join(run_folder, f"{base_name}_gap_fill_only.ply")
+        fill_only_path = os.path.join(cluster_dir, f"{base_name}_gap_fill_only.ply")
         o3d.io.write_point_cloud(fill_only_path, fill_pcd)
 
         n_fill_raw = len(fill_combined_pts)
@@ -1189,7 +1232,7 @@ def run_clustering(run_folder, base_name, visualize=True):
         n_after_voxel = len(np.asarray(structural_filled.points))
         n_filled_total = n_after_voxel
 
-        filled_path = os.path.join(run_folder, f"{base_name}_structural_filled.ply")
+        filled_path = os.path.join(cluster_dir, f"{base_name}_structural_filled.ply")
         o3d.io.write_point_cloud(filled_path, structural_filled)
 
         _dprint(f"\n  ─────────────────────────────────")
@@ -1261,10 +1304,18 @@ def visualize_clustering_result(run_folder: str, base_name: str) -> None:
     has finished — a blocking Open3D window inside the stage would pause
     the spinner indefinitely while the user inspects.
     """
+    from pipeline_paths import stage_dir
+    ransac_dir = stage_dir(run_folder, "ransac", create=False)
+    cluster_dir = stage_dir(run_folder, "clustering", create=False)
+
     def _load(name: str) -> o3d.geometry.PointCloud:
-        path = os.path.join(run_folder, f"{base_name}_{name}.ply")
-        if os.path.isfile(path):
-            return o3d.io.read_point_cloud(path)
+        # Search the cluster dir first (most viz artifacts live there),
+        # then ransac (for floor/ceiling), then the run folder root for
+        # legacy layouts.
+        for d in (cluster_dir, ransac_dir, run_folder):
+            path = os.path.join(d, f"{base_name}_{name}.ply")
+            if os.path.isfile(path):
+                return o3d.io.read_point_cloud(path)
         return o3d.geometry.PointCloud()
 
     floor_pcd = _load("floor")
@@ -1304,6 +1355,6 @@ def visualize_clustering_result(run_folder: str, base_name: str) -> None:
 # ── Standalone entry point ────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\map_lidar\Run_2026-04-16_14-29-39"
-    _base_name = "map_lidar"
+    _run_folder = r"C:\Users\dober\Desktop\emit-it_appartement-variations_2025-12-08_1542\patrimonium\Storey_2\Run_2026-05-01_11-25-13"
+    _base_name = "patrimonium_storey_2"
     run_clustering(_run_folder, _base_name, visualize=True)

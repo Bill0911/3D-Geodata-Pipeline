@@ -56,6 +56,12 @@ from segmentation.clustering import run_clustering, visualize_clustering_result
 from segmentation.region_growing import run_room_segmentation
 from segmentation.config import SegmentationConfig
 from pipeline_ui import reporter
+from pipeline_paths import (
+    RunPaths,
+    is_new_layout,
+    merge_rooms_json,
+    stage_dir,
+)
 
 
 # ── Brand style ──────────────────────────────────────────────────────────────
@@ -75,12 +81,18 @@ _PARAM_KEYS = [
     "kdtree_workers", "max_voxel_points", "region_growing_mode",
 ]
 
-def _save_params(run_folders: list, params: dict):
-    """Write _pipeline_params.json next to the first run folder."""
-    if not run_folders:
+def _save_params(paths: "RunPaths | None", run_folders: list, params: dict):
+    """Write _pipeline_params.json into the run folder (new layout) or
+    next to the first storey run folder (legacy)."""
+    if paths is not None:
+        path = paths.params_json
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    elif run_folders:
+        # Legacy fallback: write one level above the first storey run folder.
+        path = os.path.join(os.path.dirname(run_folders[0]),
+                            "_pipeline_params.json")
+    else:
         return
-    out_dir = os.path.dirname(run_folders[0])
-    path = os.path.join(out_dir, "_pipeline_params.json")
     with open(path, "w") as f:
         json.dump(params, f, indent=2)
     reporter.info(f"Params saved → {path}")
@@ -165,16 +177,27 @@ def prompt_tune_preprocessing(cfg: PreprocessingConfig, n_raw: int) -> dict:
 # ── Stages ────────────────────────────────────────────────────────────────────
 
 def stage_preprocessing(file_path: str, interactive: bool,
-                        overrides: dict = None) -> str:
+                        overrides: dict = None,
+                        paths: "RunPaths | None" = None) -> str:
     """
     Run preprocessing + normal quality gate.
     Loops on FAIL only in interactive mode. Returns preprocessed .ply path.
     """
     overrides = overrides or {}
 
+    # Stage logs and the preprocessed .ply land under ``paths.logs_dir`` /
+    # ``paths.preprocessed_ply`` when ``paths`` is supplied; otherwise they
+    # fall back to the legacy "next to the raw input" behaviour.
+    if paths is not None:
+        paths.ensure_run_skeleton()
+        log_dir = paths.logs_dir
+        preprocessed_target = paths.preprocessed_ply
+    else:
+        log_dir = os.path.dirname(file_path) or "."
+        preprocessed_target = None
+
     while True:
         reporter.header("Stage 1/4 — Preprocessing")
-        log_dir = os.path.dirname(file_path) or "."
 
         strategy = create_strategy(file_path)
         cfg = strategy.config
@@ -196,7 +219,8 @@ def stage_preprocessing(file_path: str, interactive: bool,
             sys.exit(1)
 
         with reporter.stage("Preprocessing", log_dir=log_dir):
-            preprocessed_path = strategy.preprocess(file_path)
+            preprocessed_path = strategy.preprocess(
+                file_path, output_path=preprocessed_target)
 
         if preprocessed_path is None:
             reporter.error("Preprocessing returned no output — aborting.")
@@ -231,7 +255,8 @@ def stage_preprocessing(file_path: str, interactive: bool,
         # else: loop and re-run
 
 
-def stage_ransac(preprocessed_path: str, interactive: bool):
+def stage_ransac(preprocessed_path: str, interactive: bool,
+                 paths: "RunPaths | None" = None):
     """
     Run storey detection + RANSAC. Confirms multi-storey split only in
     interactive mode.
@@ -239,7 +264,11 @@ def stage_ransac(preprocessed_path: str, interactive: bool):
     reporter.header("Stage 2/4 — RANSAC")
 
     force_single = False
-    log_dir = os.path.dirname(preprocessed_path)
+    if paths is not None:
+        paths.ensure_run_skeleton()
+        log_dir = paths.logs_dir
+    else:
+        log_dir = os.path.dirname(preprocessed_path)
 
     while True:
         with reporter.stage("Storey detection", log_dir=log_dir) as s:
@@ -275,13 +304,19 @@ def stage_ransac(preprocessed_path: str, interactive: bool):
 
     n_storeys = len(detection["storeys"])
     with reporter.stage("RANSAC plane detection", log_dir=log_dir) as s:
-        run_folders = run_ransac_on_detected(detection)
+        run_folders = run_ransac_on_detected(detection, paths=paths)
 
         if n_storeys > 1:
             from pipeline_ui import _UI_MARKER
+            from pipeline_paths import logs_dir as _logs_dir
             for i, folder in enumerate(run_folders, 1):
                 s.bullet(f"[bold]Storey {i}[/bold]")
-                wlog = os.path.join(folder, "_ransac_bullets.log")
+                # New layout: storey logs live in <storey>/logs/.
+                # Legacy layout: log sits flat in run folder.
+                wlog = os.path.join(_logs_dir(folder, create=False),
+                                    "_ransac_bullets.log")
+                if not os.path.isfile(wlog):
+                    wlog = os.path.join(folder, "_ransac_bullets.log")
                 if os.path.isfile(wlog):
                     with open(wlog, encoding="utf-8", errors="replace") as f:
                         for line in f:
@@ -294,9 +329,21 @@ def stage_ransac(preprocessed_path: str, interactive: bool):
 
 
 def _infer_base_name(run_folder: str) -> str:
-    matches = glob.glob(os.path.join(run_folder, "*_floor.ply"))
-    if matches:
-        return os.path.basename(matches[0]).replace("_floor.ply", "")
+    """Derive the filename prefix for a storey-rooted run folder.
+
+    Works for both new (``<run>/stages/ransac/<base>_floor.ply``) and
+    legacy (``<run>/<base>_floor.ply``) layouts.
+    """
+    # New layout: ransac dir has the floor.ply
+    new_match = glob.glob(os.path.join(
+        run_folder, "stages", "ransac", "*_floor.ply"))
+    if new_match:
+        return os.path.basename(new_match[0]).replace("_floor.ply", "")
+    # Legacy layout: floor.ply sits flat in the run folder
+    legacy_match = glob.glob(os.path.join(run_folder, "*_floor.ply"))
+    if legacy_match:
+        return os.path.basename(legacy_match[0]).replace("_floor.ply", "")
+    # Last-resort name inference from the folder path itself
     parent = os.path.basename(os.path.dirname(run_folder))
     grandparent = os.path.basename(
         os.path.dirname(os.path.dirname(run_folder))
@@ -307,27 +354,68 @@ def _infer_base_name(run_folder: str) -> str:
     return grandparent
 
 
+def _has_ransac_outputs(folder: str) -> bool:
+    """``True`` if ``folder`` is a storey-rooted run folder with RANSAC outputs."""
+    return bool(
+        glob.glob(os.path.join(folder, "stages", "ransac", "*_floor.ply"))
+        or glob.glob(os.path.join(folder, "*_floor.ply"))
+    )
+
+
 def _resolve_run_folders(picked: str) -> list:
-    if glob.glob(os.path.join(picked, "*_floor.ply")):
+    """Resolve a user-picked path into a list of storey-rooted run folders.
+
+    Accepts (in order of preference):
+    1. A new-layout storey-rooted folder (has ``stages/ransac/*_floor.ply``)
+    2. A new-layout multi-storey run folder (has ``storey_*`` subdirs)
+    3. A new-layout run folder with single-storey RANSAC outputs
+    4. A scan root containing ``run_<ts>/`` folders → take the latest
+    5. A legacy run folder with flat ``*_floor.ply``
+    6. A legacy scan parent with ``Storey_*/Run_<ts>/`` (multi-storey)
+    7. A legacy scan parent with ``Run_<ts>/`` folders → take the latest
+    """
+    # 1 + 5: storey-rooted folder (new or legacy)
+    if _has_ransac_outputs(picked):
         return [picked]
 
-    storey_dirs = sorted(glob.glob(os.path.join(picked, "Storey_*")))
-    if storey_dirs:
+    # 2: new-layout multi-storey run folder
+    new_storey_dirs = sorted(glob.glob(os.path.join(picked, "storey_*")))
+    new_storey_dirs = [s for s in new_storey_dirs if _has_ransac_outputs(s)]
+    if new_storey_dirs:
+        return new_storey_dirs
+
+    # 4: scan root with ``run_<ts>/`` folders (new layout)
+    new_runs = sorted(glob.glob(os.path.join(picked, "run_*")))
+    new_runs = [r for r in new_runs if os.path.isdir(r)]
+    if new_runs:
+        latest = new_runs[-1]
+        # Recurse one level: latest run folder may itself be multi-storey
+        if _has_ransac_outputs(latest):
+            return [latest]
+        sub_storey = sorted(glob.glob(os.path.join(latest, "storey_*")))
+        sub_storey = [s for s in sub_storey if _has_ransac_outputs(s)]
+        if sub_storey:
+            return sub_storey
+
+    # 6: legacy multi-storey
+    legacy_storey_dirs = sorted(glob.glob(os.path.join(picked, "Storey_*")))
+    if legacy_storey_dirs:
         folders = []
-        for s in storey_dirs:
+        for s in legacy_storey_dirs:
             runs = sorted(glob.glob(os.path.join(s, "Run_*")))
-            runs = [r for r in runs if glob.glob(os.path.join(r, "*_floor.ply"))]
+            runs = [r for r in runs if _has_ransac_outputs(r)]
             if runs:
                 folders.append(runs[-1])
         if folders:
             return folders
 
-    runs = sorted(glob.glob(os.path.join(picked, "Run_*")))
-    runs = [r for r in runs if glob.glob(os.path.join(r, "*_floor.ply"))]
-    if runs:
-        return [runs[-1]]
+    # 7: legacy single-storey under scan parent
+    legacy_runs = sorted(glob.glob(os.path.join(picked, "Run_*")))
+    legacy_runs = [r for r in legacy_runs if _has_ransac_outputs(r)]
+    if legacy_runs:
+        return [legacy_runs[-1]]
 
-    print(f"\n  ERROR: No run folder with *_floor.ply found under:\n    {picked}")
+    print(f"\n  ERROR: No run folder with RANSAC outputs found under:\n    {picked}")
     sys.exit(1)
 
 
@@ -373,8 +461,12 @@ def stage_clustering(run_folders: list, interactive: bool) -> list:
                 )
 
         stage_label = f"Clustering: Storey {idx}" if multi else "Clustering"
+        # New layout: per-storey log lives in <storey>/logs/. Legacy layout:
+        # log writes flat into the run folder. ``logs_dir`` resolves both.
+        from pipeline_paths import logs_dir as _logs_dir
+        log_dir = _logs_dir(run_folder)
         try:
-            with reporter.stage(stage_label, log_dir=run_folder):
+            with reporter.stage(stage_label, log_dir=log_dir):
                 run_clustering(run_folder, base_name, visualize=False)
             passed_folders.append(run_folder)
 
@@ -466,23 +558,35 @@ def _config_for_mode(mode: str) -> SegmentationConfig:
 
 
 def stage_region_growing(run_folders: list, interactive: bool,
-                         default_mode: str = "bottleneck_off") -> list:
+                         default_mode: str = "bottleneck_off",
+                         paths: "RunPaths | None" = None) -> list:
     """
     Region growing with per-storey review loop in interactive mode.
     In auto/params mode, runs once with default_mode and moves on.
     """
     reporter.header("Stage 4/4 — Region Growing")
 
+    # Region-growing logs are cross-storey in the new layout (one combined
+    # log under <run>/logs/region_growing.log). Fallback: the per-storey
+    # run folder for legacy layouts that didn't have a shared log dir.
+    from pipeline_paths import logs_dir as _logs_dir
+    if paths is not None and paths.layout == "new":
+        rg_log_dir = paths.logs_dir
+        os.makedirs(rg_log_dir, exist_ok=True)
+    else:
+        rg_log_dir = None  # signal "use per-storey log dir"
+
     multi = len(run_folders) > 1
     for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
+        log_dir = rg_log_dir if rg_log_dir is not None else _logs_dir(run_folder)
 
         if not interactive:
             config = _config_for_mode(default_mode)
             mode_label = _MODE_LABELS[default_mode]
             stage_label = (f"Region Growing: Storey {idx} — {mode_label}"
                            if multi else f"Region Growing — {mode_label}")
-            with reporter.stage(stage_label, log_dir=run_folder):
+            with reporter.stage(stage_label, log_dir=log_dir):
                 run_room_segmentation(run_folder, base_name, config=config)
             continue
 
@@ -501,7 +605,7 @@ def stage_region_growing(run_folders: list, interactive: bool,
             mode_label = _MODE_LABELS[mode]
             stage_label = (f"Region Growing: Storey {idx} — {mode_label}"
                            if multi else f"Region Growing — {mode_label}")
-            with reporter.stage(stage_label, log_dir=run_folder):
+            with reporter.stage(stage_label, log_dir=log_dir):
                 result = run_room_segmentation(run_folder, base_name, config=config)
 
             if viewer_path and os.path.isfile(viewer_path):
@@ -547,6 +651,57 @@ def stage_region_growing(run_folders: list, interactive: bool,
                 pass
 
     return run_folders, default_mode
+
+
+# ── Result publishing (cross-storey JSON merge + run timestamp marker) ───────
+
+def _publish_results(paths: "RunPaths", run_folders: list) -> None:
+    """Merge per-storey rooms.json into one platform-facing file in result/.
+
+    Per-storey region-growing produces ``stages/region_growing/<base>_rooms.json``
+    files; this function gathers them, calls ``merge_rooms_json``, and writes
+    a single ``<root>/result/<base>_rooms.json``. It also stamps a
+    ``.run_timestamp`` marker so re-runs are traceable even though
+    ``result/`` is overwritten each time.
+    """
+    paths.ensure_result_dir()
+    paths.write_run_timestamp_marker()
+
+    from pipeline_paths import stage_dir as _stage_dir, is_new_layout as _is_new_layout
+    per_storey = []
+    for folder in run_folders:
+        base = _infer_base_name(folder)
+        # New layout: each storey run folder has its own stages/region_growing/.
+        # Legacy: JSON sits flat in the run folder.
+        if _is_new_layout(folder):
+            rg_dir = _stage_dir(folder, "region_growing", create=False)
+        else:
+            rg_dir = folder
+        candidates = [
+            os.path.join(rg_dir, f"{base}_rooms.json"),
+            os.path.join(folder, f"{base}_rooms.json"),
+        ]
+        for c in candidates:
+            if os.path.isfile(c):
+                per_storey.append(c)
+                break
+
+    if not per_storey:
+        reporter.warn("No per-storey rooms.json files found — skipping merge.")
+        return
+
+    merged = merge_rooms_json(
+        per_storey,
+        scan_name=paths.base,
+        run_timestamp=paths.run_timestamp,
+        output_path=paths.merged_rooms_json,
+    )
+    reporter.success(
+        f"Published → {paths.merged_rooms_json}  "
+        f"({merged['n_storeys']} storey{'s' if merged['n_storeys'] != 1 else ''}, "
+        f"{merged['total_rooms']} room{'s' if merged['total_rooms'] != 1 else ''}, "
+        f"{merged['total_area_m2']:.1f} m²)"
+    )
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -604,10 +759,17 @@ def main():
 
     raw_file_path = None
     preprocessed_path = None
+    paths: "RunPaths | None" = None
 
     if entry == "preprocess":
         raw_file_path = pick_input_file()
         print(f"  Input: {raw_file_path}")
+
+        # Build the run-paths bundle up front so all stages share one
+        # timestamp + one new-layout run folder.
+        paths = RunPaths.for_new_run(raw_file_path)
+        paths.ensure_run_skeleton()
+        reporter.info(f"Run folder: {paths.run_dir}")
 
         # In tune mode, count raw points and prompt for knob overrides
         if interactive:
@@ -621,8 +783,10 @@ def main():
 
         preprocessed_path = stage_preprocessing(
             raw_file_path, interactive=interactive, overrides=overrides,
+            paths=paths,
         )
-        run_folders = stage_ransac(preprocessed_path, interactive=interactive)
+        run_folders = stage_ransac(
+            preprocessed_path, interactive=interactive, paths=paths)
         run_folders = stage_clustering(run_folders, interactive=interactive)
         if run_folders is None:
             print("\n  Pipeline stopped — no storeys to process.")
@@ -631,7 +795,20 @@ def main():
     elif entry == "ransac":
         preprocessed_path = pick_preprocessed_file()
         print(f"  Preprocessed input: {preprocessed_path}")
-        run_folders = stage_ransac(preprocessed_path, interactive=interactive)
+
+        paths = RunPaths.for_new_run(preprocessed_path)
+        paths.ensure_run_skeleton()
+        reporter.info(f"Run folder: {paths.run_dir}")
+
+        # If the preprocessed.ply isn't already at paths.preprocessed_ply,
+        # copy it so the new run folder is self-contained.
+        if os.path.abspath(preprocessed_path) != os.path.abspath(paths.preprocessed_ply):
+            os.makedirs(os.path.dirname(paths.preprocessed_ply), exist_ok=True)
+            shutil.copy2(preprocessed_path, paths.preprocessed_ply)
+            preprocessed_path = paths.preprocessed_ply
+
+        run_folders = stage_ransac(
+            preprocessed_path, interactive=interactive, paths=paths)
         run_folders = stage_clustering(run_folders, interactive=interactive)
         if run_folders is None:
             print("\n  Pipeline stopped — no storeys to process.")
@@ -644,11 +821,21 @@ def main():
         print(f"  Resolved {len(run_folders)} run folder(s):")
         for f in run_folders:
             print(f"    → {f}")
+        # When resuming from existing run folders, ``paths`` stays None and
+        # the merged-JSON / params writers fall back to the legacy
+        # behaviour (one level above the first storey run folder).
 
-    default_rg_mode = overrides.get("region_growing_mode", "bottleneck_off")
+    default_rg_mode = overrides.get("region_growing_mode", "watershed")
     run_folders, final_rg_mode = stage_region_growing(
         run_folders, interactive=interactive, default_mode=default_rg_mode,
+        paths=paths,
     )
+
+    # Publish the platform-facing rooms.json — one merged file across all
+    # storeys, written into <root>/result/. For new runs we merge from the
+    # per-storey JSON scratch paths under stages/region_growing/.
+    if paths is not None:
+        _publish_results(paths, run_folders)
 
     # Collect final params and save
     final_params = {
@@ -659,7 +846,7 @@ def main():
         "max_voxel_points":    overrides.get("max_voxel_points", 4_000_000),
         "region_growing_mode": final_rg_mode,
     }
-    _save_params(run_folders, final_params)
+    _save_params(paths, run_folders, final_params)
 
     print("\n" + "=" * 65)
     print(f"  PIPELINE COMPLETE  [{mode_label}]")

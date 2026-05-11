@@ -24,7 +24,7 @@ Consumes RANSAC output and performs three phases in order:
 
 **Entry point:** `run_clustering(run_folder, base_name, visualize=True)` in `segmentation/clustering.py`
 **Called from:** `run_pipeline.py` after the RANSAC Health Check passes
-**Standalone:** the `if __name__ == "__main__":` block (line 1225) runs on hardcoded Windows paths — for debugging only, not used in production
+**Standalone:** the `if __name__ == "__main__":` block (line 1343) runs on hardcoded Windows paths — for debugging only, not used in production
 
 **Required inputs** (all produced by RANSAC):
 - `{base_name}_rest.ply` — required
@@ -53,8 +53,17 @@ Before clustering REST, walls are re-clustered at tighter eps to catch door pane
 - A typical door leaf: 0.6–1.0 m wide × 0.03–0.10 m deep → ~0.03–0.10 m²
 - Saved to `_doors_removed.ply`
 
-> **⚠ DEAD CODE — ceiling-infrastructure branch**
-> The `is_ceiling_infra` check (line 643: `ceiling_only = reaches_ceiling and not reaches_floor`) lives **inside** the `if is_wall:` block. But `is_wall` already requires `reaches_floor = True`, so `ceiling_only` is always `False` here. **This branch never fires**, and `_ceiling_infra_removed.ply` is never produced. If you want it to catch HVAC ducts / beams, the check must be moved **outside** the `if is_wall:` block (or the nesting restructured).
+**Filter A — partial-height wall-attached furniture** (clustering.py ≈ 688–717):
+A cluster that *did* pass `is_wall` (touches floor, tall enough) is reclaimed as furniture if its top sits well below the ceiling:
+- `is_partial_height = (not reaches_ceiling) AND (gap_to_ceiling > FURNITURE_MIN_CEILING_GAP)`
+- `gap_to_ceiling = (HEIGHT_MIN + HEIGHT_RANGE) - cluster_h_max`
+- `FURNITURE_MIN_CEILING_GAP = 0.40 m` (clustering.py:57)
+- Catches counter-backs (~0.9 m), lower/mid cabinets, half-height room dividers — anything that "looks wall-like from the floor up" but doesn't reach the ceiling.
+- Reclaimed clusters are added to `reclaim_as_furniture_indices` and concatenated into REST so Phase 1 can reclassify them.
+- Console emits `[Filter A] Reclaimed N partial-height cluster(s)…`.
+
+> **⚠ DEAD-CODE STATUS — ceiling-infrastructure branch**
+> A real `elif is_ceiling_infra:` arm now exists (lines 704–710) and would write `_ceiling_infra_removed.ply` — *if* it ever fired. But the predicate `ceiling_only = reaches_ceiling AND not reaches_floor` lives **inside** the `if is_wall:` block, and `is_wall` already requires `reaches_floor=True`. So `ceiling_only` is structurally always `False` and the elif still never executes. The path is wired up but unreachable. To catch HVAC ducts / beams, the check (and `is_ceiling_infra` decision) must be moved **outside** the `if is_wall:` block — `is_wall` and `is_ceiling_infra` are mutually exclusive by construction, not alternatives within the same if.
 
 **Silently reclaimed as furniture** (not well-advertised in the console output):
 - Wall DBSCAN clusters with fewer than 20 points
@@ -116,15 +125,23 @@ Four sub-checks. Any one triggers:
    - `is_thin_slab = thickness < 0.12`
    - `thin_axis_is_horizontal = |pca_thin_axis[vertical_axis]| < 0.40`
 
-2. **Near known wall plane** — `is_tall AND near_wall_plane AND is_planar`
+2. **Near known wall plane** — `is_tall AND near_wall_plane AND is_planar AND not is_partial_height`
    - `near_wall_plane` = centroid within 0.10 m of some wall plane AND PCA-thin-axis · wall_normal > 0.75
+   - The `not is_partial_height` guard (Filter C) blocks counter-backs and uppers that happen to align with a known wall plane from being merged into walls. See **Filter C** below.
 
-3. **Full-height structural** — `grounded AND reaches_ceiling AND h_span > HEIGHT_RANGE * 0.55 AND (is_planar OR is_thin_slab)`
+3. **Full-height structural** — `grounded AND reaches_ceiling AND h_span > HEIGHT_RANGE * 0.55`, then `(is_planar OR is_thin_slab) AND is_wall_thickness`
    - `reaches_ceiling = top ≥ HEIGHT_MIN + HEIGHT_RANGE * 0.80`
-   - Planar/thin requirement is what prevents full-height cabinets from being reclassified as walls
+   - `is_wall_thickness = thickness ≤ 0.30 m` — Filter C addition; blocks deep full-height cabinets (>30 cm thick) from being reclassified as walls even if PCA reads as planar.
 
 4. **Tall thin slab near wall** — `is_tall AND is_thin_slab AND close_to_wall_surface`
    - `close_to_wall_surface` = centroid within 0.30 m of any wall point (KDTree, k=1)
+
+**Filter C — wall-attached furniture safeguards** (clustering.py 196–202): two predicates computed before the four sub-checks above and consumed by sub-checks #2 and #3:
+- `is_partial_height = (not reaches_ceiling) AND (gap_to_ceiling > FURNITURE_MIN_CEILING_GAP)` — same predicate Filter A uses in Phase 0, applied here to block "partial-height + near-wall-plane" clusters from being merged back into walls.
+- `is_wall_thickness = thickness ≤ 0.30 m` — typical interior walls are ≤ 0.30 m thick; deeper clusters are cabinets.
+- Together they catch counter-backs, kitchen uppers, and cabinet runs that geometrically resemble walls.
+
+**Note on commit history:** filters were experimented with as A/B/C/D/E. Filters B and E were reverted as over-aggressive (commit `fb5ab23`). Only **A** (Phase 0) and **C** (classify_cluster Rule 1) are live in current code.
 
 #### Rule 2 — Noise → discarded
 - **Floating small:** `not near_floor AND extent.max() < 0.40 AND n < 3000`
@@ -236,7 +253,7 @@ All fill points are concatenated with the colored structural cloud, then voxel-d
 | `_gap_fill_only.ply` | Fill points only, for visual inspection |
 | `_furniture_removed.ply` | Furniture-only cloud |
 | `_doors_removed.ply` | Removed door panels (written only if any found) |
-| `_ceiling_infra_removed.ply` | **Never written** — see dead-code warning in Phase 0 |
+| `_ceiling_infra_removed.ply` | Wired up to write when `n_ceiling_infra > 0`, but the predicate that increments it is structurally unreachable inside `if is_wall:` — see dead-code warning in Phase 0. In practice the file is never produced. |
 | `_reclaimed_doors_walls.ply` | Clusters reclassified by Rule 1 (written only if any) |
 | `_noise.ply` | DBSCAN noise + classification noise (black) |
 | `_full_segmented.ply` | Complete scene with all categories |
@@ -299,19 +316,22 @@ All fill points are concatenated with the colored structural cloud, then voxel-d
 
 | Constant | Value | Location | Affects |
 |----------|-------|----------|---------|
-| `MIN_CLUSTER_POINTS` | 200 | clustering.py:13 | Phase 1 noise gate, oversized-split minimum |
-| `CLUSTERING_EPS_MULTIPLIER` | 5 | clustering.py:15 | DBSCAN eps on REST |
-| `CLUSTERING_EPS_MAX` | 0.06 | clustering.py:16 | Cap on DBSCAN eps |
-| `CLUSTERING_MIN_POINTS` | 5 | clustering.py:17 | DBSCAN core-point min |
-| `WALL_RECLAIM_HEIGHT_RATIO` | 0.30 | clustering.py:19 | Phase 0 wall height gate |
-| `DOOR_MAX_HORIZ_SPAN_M` | 1.5 | clustering.py:22 | Phase 0 door detection |
-| `DOOR_MAX_FOOTPRINT_M2` | 0.50 | clustering.py:23 | Phase 0 door detection |
-| `DOOR_MIN_HEIGHT_RATIO` | 0.55 | clustering.py:24 | Phase 0 door detection |
-| `CEILING_INFRA_MIN_BOTTOM_RATIO` | 0.40 | clustering.py:27 | **dead code** — never used |
-| `REFINEMENT_EPS_FACTOR` | 0.7 | clustering.py:30 | Oversized-cluster split |
-| `MAX_SINGLE_OBJECT_EXTENT` | 2.5 m | clustering.py:33 | Oversized trigger |
-| `MAX_SINGLE_OBJECT_POINTS` | 15,000 | clustering.py:34 | Oversized trigger |
-| `MAX_SUB_CLUSTERS` | 30 | clustering.py:35 | Split fragment cap |
+| `MIN_CLUSTER_POINTS` | 200 | clustering.py:36 | Phase 1 noise gate, oversized-split minimum |
+| `CLUSTERING_EPS_MULTIPLIER` | 5 | clustering.py:38 | DBSCAN eps on REST |
+| `CLUSTERING_EPS_MAX` | 0.06 | clustering.py:39 | Cap on DBSCAN eps |
+| `CLUSTERING_MIN_POINTS` | 5 | clustering.py:40 | DBSCAN core-point min |
+| `WALL_RECLAIM_HEIGHT_RATIO` | 0.30 | clustering.py:42 | Phase 0 wall height gate |
+| `DOOR_MAX_HORIZ_SPAN_M` | 1.5 | clustering.py:45 | Phase 0 door detection |
+| `DOOR_MAX_FOOTPRINT_M2` | 0.50 | clustering.py:46 | Phase 0 door detection |
+| `DOOR_MIN_HEIGHT_RATIO` | 0.55 | clustering.py:47 | Phase 0 door detection |
+| `CEILING_INFRA_MIN_BOTTOM_RATIO` | 0.40 | clustering.py:50 | Wired into `is_ceiling_infra` predicate but predicate is unreachable inside `if is_wall:` — see Phase 0 dead-code note |
+| `FURNITURE_MIN_CEILING_GAP` | 0.40 m | clustering.py:57 | Filter A (Phase 0) and Filter C (Rule 1) — partial-height cabinet detection |
+| `REFINEMENT_EPS_FACTOR` | 0.7 | clustering.py:60 | Oversized-cluster split |
+| `REFINEMENT_MIN_POINTS` | 5 | clustering.py:61 | Oversized refinement DBSCAN core-point min |
+| `REFINEMENT_MIN_CLUSTER` | 200 | clustering.py:62 | Oversized refinement min sub-cluster size |
+| `MAX_SINGLE_OBJECT_EXTENT` | 2.5 m | clustering.py:63 | Oversized trigger |
+| `MAX_SINGLE_OBJECT_POINTS` | 15,000 | clustering.py:64 | Oversized trigger |
+| `MAX_SUB_CLUSTERS` | 30 | clustering.py:65 | Split fragment cap |
 
 ## Architecture Notes
 
@@ -331,7 +351,7 @@ Unlike the RANSAC stage, clustering does not have a `ClusteringConfig` — all t
 - **Ceiling-infrastructure removal** in Phase 0 (see warning above). The `_ceiling_infra_removed.ply` file is never produced.
 
 ### Standalone invocation
-The `if __name__ == "__main__":` block uses a hardcoded Windows run-folder path (line 1226). It's for developer debugging only — production runs always come through `run_pipeline.py`, which passes the correct paths and `visualize=False`.
+The `if __name__ == "__main__":` block uses a hardcoded Windows run-folder path (line 1343). It's for developer debugging only — production runs always come through `run_pipeline.py`, which passes the correct paths and `visualize=False`.
 
 ### Cross-references
 - RANSAC inputs & the `plane_models.npy` contract: see `ransac` skill

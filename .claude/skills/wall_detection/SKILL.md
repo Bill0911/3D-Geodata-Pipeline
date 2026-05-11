@@ -184,6 +184,33 @@ Furniture has a horizontal top surface; real walls connect to the ceiling.
 
 Runs only in the post-pipeline section of `process_single_storey`, not inside `extract_walls`.
 
+### 4b. Layer-Stacking Filter — `filter_furniture_by_layer_stacking()`
+Column-completeness test based on Fotsing 2024 (BTU Cottbus PhD, ch. 3.2). Complements the cap filter: where the cap filter requires positive horizontal-cap points in REST, this filter requires only the cluster's own vertical-layer pattern, so it survives REST being drained.
+
+The dataclass default is `layer_stacking_enabled: bool = False`, but the **module-level `CONFIG = PipelineConfig(layer_stacking_enabled=True, …)` flips it on by default for `process_single_storey`**. Standalone callers constructing their own `PipelineConfig` must opt in explicitly.
+
+- Slices the storey range `[height_min, height_min + height_range]` into `layer_stacking_n_layers = 10` horizontal layers (top edge inclusive — points exactly at ceiling go in the last layer).
+- **Density-aware per-layer threshold** (`layer_stacking_density_aware = True`): a layer counts as occupied only when it holds at least `max(layer_stacking_min_layer_points = 3, layer_stacking_density_ratio × cluster_size)` points. Default ratio = `0.04` → a 700-pt cluster needs 28 pts/layer, not 3. Without this, a handful of clustering-noise stragglers pulled into the wall *above* a counter falsely "fill" the gap layers and the cluster scores 10/10 binary presence even though 95% of its mass sits at counter height. Set `layer_stacking_density_aware = False` to revert to the absolute floor.
+- Cluster passes if `layer-presence ratio ≥ layer_stacking_min_presence = 0.75` (≥ 8/10 layers occupied).
+- Failing clusters branch on the present-layer pattern:
+  - **Contiguous block, missing at TOP** (`first_present == 0`, `last_present < n_layers - 1`) → cabinet pattern, runs the sub-room safety stages below.
+  - **Contiguous block, missing at BOTTOM** (cluster floats high) → kept; left to `filter_ceiling_fixtures` to avoid double-flagging.
+  - **Non-contiguous (`layer_stacking_split_hollow = True`, default ON)** → inspects the contiguous floor-anchored bottom block. If it is at least `layer_stacking_hollow_min_block_layers = 2` thick **and** its top edge sits below `height_min + min_storey_height` (1.8 m above floor), the cluster is flagged as furniture (counter / cabinet w/ noise / counter+wall composite). Otherwise kept as uncertain. Without this branch, kitchen islands fused with the co-planar wall behind them produce non-contiguous patterns (e.g. `####.#.####`) and silently survive as walls.
+- **Sub-room wall safety, three stages** (apply to the contiguous-bottom-anchored cabinet path; the non-contiguous hollow-split branch goes straight to flag/keep without probing):
+  - *Short-circuit:* if `cluster_top < height_min + min_storey_height` (1.8 m above floor by default), the cluster cannot be a sub-room wall → flag immediately, no probe. Catches counters, base cabinets, kneewalls.
+  - *Ceiling-exclusion clamp:* the probe's upper search bound is `min(cluster_top + local_ceiling_height_tol, height_min + height_range - 0.20)`. Without this clamp, a cluster whose top is within ~0.5 m of the actual ceiling would have its probe band reach the ceiling itself and pick up the ceiling's horizontal-normal points, falsely exempting the cluster. If clamping leaves no headroom (cluster top within 0.20 m of ceiling), the probe is skipped — at that point the cluster effectively reaches the ceiling and would already have passed `min_presence`.
+  - *Above the threshold and below the clamp:* probe for a HORIZONTAL-normal local ceiling. Inlined (not `find_local_ceiling()`); requires `|n_v| > 0.6` on candidate points — without this, the wall continuing UP behind a tall cabinet masquerades as a local ceiling and the cabinet escapes.
+  - Reuses `local_ceiling_*` config (xy_pad, height_tol, min_points, min_h_spread).
+- Skips clusters with fewer than `layer_stacking_min_cluster_points = 100` points.
+
+Every per-cluster decision logs the actual layer pattern as `pat=##.##.####` so the post-run `ransac.log` shows what fired without needing a separate diagnostic script. The header line at filter start prints the effective threshold formula when density-aware is on.
+
+Runs only in the post-pipeline section, between the cap filter (B) and the ceiling-fixture filter (C). Order rationale: cap filter catches cabinets that left cap-points in REST; layer-stacking catches the residual where REST was drained. Ceiling-fixture filter still owns the bottom-missing case.
+
+**Known limitations:**
+- *Wall with a low/mid-height window* (sill < 1.8 m, lintel > 1.8 m) has the same `####.....##` signature as the counter+wall composite — the hollow-split branch will flag it. Set `layer_stacking_split_hollow = False` per-scan if this case appears in your data.
+- *Floor-to-ceiling cabinetry* (built-in pantries that genuinely reach the ceiling with dense points throughout — Fotsing p.52) still defeats the filter even with density-awareness, because every layer legitimately contains > 4 % of cluster points. The parallel-furniture filter handles these, but only fires when the wall *behind* the cabinet has been independently detected.
+
 ### 5. Ceiling Fixture Filter — `filter_ceiling_fixtures()`
 Removes chandeliers, light rails, ducts, and floating objects.
 
@@ -207,7 +234,10 @@ Runs **twice:** once pre-final-recovery inside `extract_walls`, once in the post
 
 ### Symptom: A cabinet / shelf is classified as a wall
 - **Cause:** Parallel furniture filter didn't fire. *Solution:* Check if there's a larger wall behind it (distance 0.3–0.8 m). The filter requires a taller or wider parallel wall within 1 m. If no such neighbor exists, the filter can't fire.
-- **Cause:** Horizontal cap filter didn't fire. *Solution:* Verify the furniture has horizontal top-surface points in REST (≥ 15 within 0.30 m of top). If REST was aggressively drained, cap detection fails.
+- **Cause:** Horizontal cap filter didn't fire. *Solution:* Verify the furniture has horizontal top-surface points in REST (≥ 15 within 0.30 m of top). If REST was aggressively drained, cap detection fails. The layer-stacking filter is the next safety net (default ON in the module-level `CONFIG`) — it doesn't need REST cap points, only the cluster's own vertical-layer pattern. Open `ransac.log` and read the `LAYER-STACKING FURNITURE FILTER...` block: every cluster prints `pat=##.##.####` so you can see exactly which pattern fired.
+- **Cause:** Layer-stacking filter saw the cluster as 10/10 binary presence (clustering noise stragglers filling every layer). *Solution:* Confirm `layer_stacking_density_aware = True` (default). Read the filter's header line in `ransac.log` — it should say `density-aware: ON (threshold = max(3, 4% × cluster size))`. If still 10/10 with density-aware on, the cluster is genuinely floor-to-ceiling (built-in pantry case Fotsing acknowledged as unsolved); only the parallel-furniture filter can catch it, and only when the wall *behind* the cabinet has been independently detected.
+- **Cause:** Counter+wall composite produced a non-contiguous pattern that the legacy "scattered missing → kept (uncertain)" branch let through. *Solution:* Verify `layer_stacking_split_hollow = True` (default). The hollow-split branch flags non-contiguous clusters whose contiguous floor-anchored bottom block tops out below 1.8 m above floor. Look for `→ furniture (counter / cabinet w/ noise or composite)` lines in `ransac.log`.
+- **Cause:** Cap filter exempted the counter as a "local ceiling". *Solution:* Look for `cap is a local ceiling` lines in the cap-filter block. The cap exemption fires when a wide horizontal surface sits above the cluster top — and a kitchen countertop fits that description. The layer-stacking filter is the second-line defense for this case; it runs after the cap filter and ignores the local-ceiling exemption.
 - **Cause:** Thickness filter didn't split. *Solution:* Composite must be > 0.25 m thick AND have a clear gap in signed distances. A tightly-packed cabinet+wall may not have a gap.
 - **Cause:** Roughness filter too permissive. *Solution:* Check if `roughness_max` was auto-scaled up (logged in console as "ROUGHNESS_MAX scaled …"). For clean LiDAR data you can override `roughness_max` lower.
 
@@ -215,6 +245,9 @@ Runs **twice:** once pre-final-recovery inside `extract_walls`, once in the post
 - **Cause:** Parallel filter fired on an adjacent-room wall that looks like a parallel surface. *Solution:* Check `max_distance = 1.0` and `min_distance = 0.10`. Adjacent room walls are usually >2 m apart so shouldn't trigger; but narrow corridors can be borderline.
 - **Cause:** Sub-room wall below escape-clause threshold. *Solution:* The escape clause only kicks in when height mode triggers AND `spans[i] ≥ min_storey_height (1.8 m)` AND wall reaches floor. A 1.6 m partition wall won't get the escape.
 - **Cause:** Cap filter fired because wall doesn't reach ceiling. *Solution:* The filter only considers walls that don't reach the ceiling. If a wall should reach the ceiling but doesn't, the issue is upstream (preprocessing or RANSAC thresholds).
+- **Cause:** Layer-stacking filter ate a sub-room wall whose dropped-ceiling probe failed. *Solution:* The filter's probe requires (a) cluster_top ≥ `height_min + min_storey_height` (1.8 m), and (b) ≥ `local_ceiling_min_points = 30` candidate points with VERTICAL normals (|n_v| > 0.6) within `local_ceiling_height_tol = 0.5 m` of cluster top, with horizontal spread ≥ `local_ceiling_min_h_spread = 0.5 m`. If the dropped ceiling has too few points, or its normals are too noisy to read as horizontal, the probe returns None. Either disable `layer_stacking_enabled`, increase `local_ceiling_height_tol`, or lower `local_ceiling_min_points`.
+- **Cause:** Layer-stacking hollow-split flagged a wall with a low/mid window (sill < 1.8 m, lintel > 1.8 m). The `####.....##` pattern from a window is indistinguishable from a counter+wall composite by layer pattern alone. *Solution:* Set `layer_stacking_split_hollow = False` per scan, or bump `layer_stacking_hollow_min_block_layers` to 3 so a thin 2-layer counter pattern doesn't match. The non-split fallback reverts to the legacy "kept (uncertain)" behavior for non-contiguous clusters.
+- **Cause:** Density-aware threshold demoted a thin but legitimate wall layer to "missing". A wall with sparse scanning in a couple of layers can drop below `4% × cluster_size` per layer. *Solution:* Lower `layer_stacking_density_ratio` to `0.02` (2 % of cluster size) or set `layer_stacking_density_aware = False` to revert to the absolute-3 floor.
 - **Cause:** Roughness filter borderline case. *Solution:* If a real wall has roughness > 0.045, check preprocessing `consistency_threshold` — noisy normals produce noisy inliers.
 
 ### Symptom: Small partition wall not detected

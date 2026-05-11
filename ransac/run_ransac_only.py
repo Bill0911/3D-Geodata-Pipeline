@@ -33,13 +33,19 @@ CONFIG = PipelineConfig(random_seed=RANDOM_SEED)
 def main():
     np.random.seed(RANDOM_SEED)
 
-    input_dir = os.path.dirname(file_path)
     full_filename = os.path.basename(file_path)
     base_name = os.path.splitext(full_filename)[0].replace("_preprocessed", "")
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
-    cloud_folder = os.path.join(input_dir, base_name)
-    run_folder = os.path.join(cloud_folder, f"Run_{timestamp}")
+    # Use the new layout: outputs land under <input_parent>/run_<ts>/stages/...
+    _project_root = os.path.dirname(_RANSAC_DIR)
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
+    from pipeline_paths import RunPaths
+    paths = RunPaths.for_new_run(file_path, run_timestamp=timestamp)
+    paths.ensure_run_skeleton()
+    paths.ensure_storey_skeleton(0)
+    run_folder = paths.run_dir
 
     print("=" * 65)
     print("  RANSAC PIPELINE — Single-Storey (No Storey Detection)")
