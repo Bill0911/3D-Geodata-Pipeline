@@ -431,7 +431,7 @@ def stage_clustering(run_folders: list, interactive: bool) -> list:
 
     for idx, run_folder in enumerate(run_folders, 1):
         base_name = _infer_base_name(run_folder)
-        result = evaluate_ransac(run_folder, base_name)
+        result = evaluate_ransac(run_folder, base_name, interactive=interactive)
         grade = result["grade"]
 
         if grade == "SKIP":

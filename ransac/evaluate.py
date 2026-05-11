@@ -53,7 +53,7 @@ _LABELS = {
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def evaluate_ransac(run_folder: str, base_name: str) -> dict:
+def evaluate_ransac(run_folder: str, base_name: str, interactive: bool = True) -> dict:
     """
     Load saved RANSAC outputs and grade segmentation quality.
 
@@ -159,8 +159,9 @@ def evaluate_ransac(run_folder: str, base_name: str) -> dict:
     if grade == "PASS":
         return {"grade": grade, "metrics": metrics, "issues": []}
 
-    # ── Visualization (WARN / FAIL only) ──────────────────────────────────────
-    _show_health_chart(metrics, grade, grade_color, issues, base_name)
+    # ── Visualization (WARN / FAIL only, interactive mode only) ───────────────
+    if interactive:
+        _show_health_chart(metrics, grade, grade_color, issues, base_name)
 
     return {"grade": grade, "metrics": metrics, "issues": issues}
 
