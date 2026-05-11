@@ -215,7 +215,7 @@ def stage_preprocessing(file_path: str, interactive: bool,
         if "max_voxel_points" in overrides:
             cfg.max_voxel_points = overrides["max_voxel_points"]
 
-        if not check_cloud_density(file_path, cfg):
+        if not check_cloud_density(file_path, cfg, interactive=interactive):
             sys.exit(1)
 
         with reporter.stage("Preprocessing", log_dir=log_dir):

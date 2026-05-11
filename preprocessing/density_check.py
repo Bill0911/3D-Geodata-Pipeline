@@ -230,13 +230,14 @@ def _build_warning_box(
 
 
 #  Public API
-def check_cloud_density(file_path: str, config) -> bool:
+def check_cloud_density(file_path: str, config, interactive: bool = True) -> bool:
     """
     Pre-check point cloud density before preprocessing begins.
 
     Returns True to proceed with preprocessing, False to abort.
     Skips silently when density_check_enabled is False or format
-    is unrecognized.
+    is unrecognized.  In non-interactive mode, warnings are printed
+    but the function always returns True (pipeline continues).
     """
     if not config.density_check_enabled:
         return True
@@ -285,6 +286,10 @@ def check_cloud_density(file_path: str, config) -> bool:
         density_exceeded=density_exceeded,
     )
     print(f"\n{warning}\n")
+
+    if not interactive:
+        print(f"  {_DIM}Proceeding automatically (auto/params mode).{_RESET}\n")
+        return True
 
     # ── User prompt (default = abort) ──
     try:
