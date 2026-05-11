@@ -536,7 +536,11 @@ class RunPaths:
         os.makedirs(self.run_dir, exist_ok=True)
         os.makedirs(self.logs_dir, exist_ok=True)
         os.makedirs(self.preprocessing_dir, exist_ok=True)
-        os.makedirs(self.region_growing_dir, exist_ok=True)
+        # stages/region_growing/ is NOT pre-created here.
+        # For single-storey runs it is created on demand by stage_dir() in
+        # region_growing.py. For multi-storey runs the dir lives per-storey
+        # (storey_N/stages/region_growing/) and must never appear at the
+        # top-level run dir.
 
     def ensure_storey_skeleton(self, storey_index: int) -> None:
         if self.layout == "legacy":

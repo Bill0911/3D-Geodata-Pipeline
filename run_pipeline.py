@@ -667,14 +667,18 @@ def _publish_results(paths: "RunPaths", run_folders: list) -> None:
     paths.ensure_result_dir()
     paths.write_run_timestamp_marker()
 
+    from pipeline_paths import stage_dir as _stage_dir, is_new_layout as _is_new_layout
     per_storey = []
     for folder in run_folders:
         base = _infer_base_name(folder)
-        # The per-storey scratch JSON lives in the run-level
-        # stages/region_growing/ dir for new layout, or flat in the run
-        # folder for legacy.
+        # New layout: each storey run folder has its own stages/region_growing/.
+        # Legacy: JSON sits flat in the run folder.
+        if _is_new_layout(folder):
+            rg_dir = _stage_dir(folder, "region_growing", create=False)
+        else:
+            rg_dir = folder
         candidates = [
-            os.path.join(paths.region_growing_dir, f"{base}_rooms.json"),
+            os.path.join(rg_dir, f"{base}_rooms.json"),
             os.path.join(folder, f"{base}_rooms.json"),
         ]
         for c in candidates:
