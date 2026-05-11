@@ -1,0 +1,20 @@
+Work Summary - Friday, May 8, 2026
+
+1. Watershed & Room Segmentation Refinement:
+   - Implemented a 3-gate boundary policy for watershed "strict mode" to resolve over-splitting in hallways (G1: wall mask proximity, G2: saddle depth, G3: 3D RANSAC wall-plane check).
+   - Introduced a "Combined-evidence force-merge" rule to protect real doorways (tight constrictions) even when RANSAC misses a wall, preventing rooms from being swallowed into adjacent hallways.
+   - Added detailed per-pair watershed gate trace logging to provide transparency into room merge/split decisions.
+
+2. Performance Monitoring & Analytics:
+   - Added 5 new instrumentation hooks to the RANSAC pipeline for capturing high-resolution timing, geometric health, and recovery metrics.
+   - Developed `tools/ransac_perf_charts.py` to automatically generate a 9-chart performance dashboard (including point budget, wall cascade, stage timing, and speedup) from pipeline log files.
+   - Deployed a "Pipeline Performance Visualizer" agent definition to streamline the generation and auditing of performance reports.
+
+3. Pipeline Infrastructure & Output Layout:
+   - Centralized run-folder management in `pipeline_paths.py`, introducing a new structured layout that separates user results, logs, and stage-specific artifacts.
+   - Overhauled `run_pipeline.py` to utilize the new `RunPaths` API, ensuring the orchestrator is robust to multi-storey folder structures and improving the interactive prompt flow.
+   - Updated all core modules (Preprocessing, RANSAC, Clustering, Region Growing) to be layout-agnostic, removing hard-coded path assumptions.
+
+4. Documentation & Research:
+   - Created `notebooklm/RANSAC_workflow.md` as a reference document for AI-assisted research and workflow optimization.
+   - Updated project skill files and local settings to support the new instrumentation, paths, and visualization tools.
