@@ -39,7 +39,7 @@ _THRESHOLDS = {
 }
 
 
-def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
+def evaluate_normals(pcd_path: str, source_path: str = None, interactive: bool = True) -> dict:
     """
     Load a preprocessed .ply, compute normal alignment, display histogram.
 
@@ -187,7 +187,9 @@ def evaluate_normals(pcd_path: str, source_path: str = None) -> dict:
     )
 
     plt.tight_layout()
-    plt.show()
+    if interactive:
+        plt.show()
+    plt.close(fig)
 
     return {
         "grade": grade,

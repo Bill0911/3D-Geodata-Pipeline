@@ -227,7 +227,7 @@ def stage_preprocessing(file_path: str, interactive: bool,
             sys.exit(1)
 
         with reporter.stage("Normal quality check", log_dir=log_dir):
-            result = evaluate_normals(preprocessed_path, source_path=file_path)
+            result = evaluate_normals(preprocessed_path, source_path=file_path, interactive=interactive)
         grade = result["grade"]
         aligned_pct = result["aligned_frac"] * 100
 

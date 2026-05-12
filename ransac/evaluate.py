@@ -269,3 +269,4 @@ def _show_health_chart(metrics, grade, grade_color, issues, base_name):
 
     plt.tight_layout()
     plt.show()
+    plt.close(fig)
