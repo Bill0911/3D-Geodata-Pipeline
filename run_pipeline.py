@@ -7,6 +7,9 @@ Usage
     python run_pipeline.py --tune               # tune: prompt for knobs + all gates on
     python run_pipeline.py --params params.json # params: load saved knobs, no prompts
 
+    # Headless service mode (skips file picker + entry prompt; for backend integration)
+    python run_pipeline.py --input PATH --start-from {preprocess,ransac,region}
+
 Auto mode
 ---------
 File picker opens, pipeline runs end-to-end unattended. Voxel size and filter
@@ -24,6 +27,14 @@ Params mode
 -----------
 Loads a _pipeline_params.json from a previous tune run. Uses those exact values,
 no prompts, no gates — fully deterministic replay.
+
+Headless / service mode
+-----------------------
+``--input`` and ``--start-from`` together bypass the file picker and the
+"where to start" prompt. Combine with ``--params`` (or leave it off for auto
+defaults) to make the pipeline fully callable by ``pipeline_service.py`` or
+any backend processing service. ``--tune`` is incompatible — tuning is
+interactive by design.
 
 At any interactive prompt, typing 'q' / selecting "Quit" aborts the pipeline.
 """
@@ -716,6 +727,15 @@ def _parse_args():
             "  (default)        Auto — bracket defaults, no prompts\n"
             "  --tune           Interactive — prompt knobs + all quality gates\n"
             "  --params FILE    Replay — load saved params, no prompts\n"
+            "\n"
+            "Headless (service) mode:\n"
+            "  --input PATH --start-from STAGE\n"
+            "                   Skip file picker + entry prompt. STAGE is one of\n"
+            "                   preprocess | ransac | region. For 'preprocess' PATH\n"
+            "                   is a raw scan; for 'ransac' a *_preprocessed.ply;\n"
+            "                   for 'region' an existing run folder. Combine with\n"
+            "                   --params for deterministic replay. Incompatible\n"
+            "                   with --tune.\n"
         ),
     )
     group = p.add_mutually_exclusive_group()
@@ -723,11 +743,50 @@ def _parse_args():
                        help="Interactive tuning mode")
     group.add_argument("--params", metavar="FILE",
                        help="Load params from a _pipeline_params.json")
+    p.add_argument("--input", metavar="PATH",
+                   help="Headless mode: path to raw scan, preprocessed PLY, "
+                        "or existing run folder. Requires --start-from.")
+    p.add_argument("--start-from", dest="start_from",
+                   choices=("preprocess", "ransac", "region"),
+                   help="Headless mode: pipeline entry point. Requires --input.")
     return p.parse_args()
+
+
+def _validate_headless_input(path: str, start_from: str) -> None:
+    """Validate that --input matches the shape required by --start-from.
+
+    Aborts with exit code 2 (CLI usage error) on mismatch — same convention
+    argparse uses, so a service can distinguish bad-request from pipeline
+    failure (exit code 1) via the exit code alone.
+    """
+    if start_from == "region":
+        if not os.path.isdir(path):
+            print(f"\n  ERROR: --start-from region expects a directory, got: {path}")
+            sys.exit(2)
+    else:
+        if not os.path.isfile(path):
+            print(f"\n  ERROR: --input file not found: {path}")
+            sys.exit(2)
+        if start_from == "ransac" and not path.lower().endswith(".ply"):
+            print(f"\n  ERROR: --start-from ransac expects a .ply file, got: {path}")
+            sys.exit(2)
 
 
 def main():
     args = _parse_args()
+
+    # ── Headless / service mode validation ─────────────────────────────
+    # --input and --start-from must come together; neither alone makes sense.
+    if bool(args.input) ^ bool(args.start_from):
+        print("\n  ERROR: --input and --start-from must be specified together.")
+        sys.exit(2)
+    headless = bool(args.input)
+    if headless and args.tune:
+        print("\n  ERROR: --tune cannot be combined with --input/--start-from "
+              "(tuning is interactive by design).")
+        sys.exit(2)
+    if headless:
+        _validate_headless_input(args.input, args.start_from)
 
     # Determine mode
     if args.tune:
@@ -745,24 +804,28 @@ def main():
         overrides = {}
 
     reporter.banner()
-    reporter.info(f"Mode: {mode_label}")
+    reporter.info(f"Mode: {mode_label}{' (headless)' if headless else ''}")
 
-    entry = prompt_choice(
-        "Where would you like to start?",
-        [
-            ("Start from Preprocessing (raw cloud)",                 "preprocess"),
-            ("Continue from RANSAC (already-preprocessed .ply)",     "ransac"),
-            ("Continue from Region Growing (existing run folder)",   "region"),
-            ("Quit",                                                  "quit"),
-        ],
-    )
+    if headless:
+        entry = args.start_from
+        reporter.info(f"Headless entry: {entry} → {args.input}")
+    else:
+        entry = prompt_choice(
+            "Where would you like to start?",
+            [
+                ("Start from Preprocessing (raw cloud)",                 "preprocess"),
+                ("Continue from RANSAC (already-preprocessed .ply)",     "ransac"),
+                ("Continue from Region Growing (existing run folder)",   "region"),
+                ("Quit",                                                  "quit"),
+            ],
+        )
 
     raw_file_path = None
     preprocessed_path = None
     paths: "RunPaths | None" = None
 
     if entry == "preprocess":
-        raw_file_path = pick_input_file()
+        raw_file_path = args.input if headless else pick_input_file()
         print(f"  Input: {raw_file_path}")
 
         # Build the run-paths bundle up front so all stages share one
@@ -793,7 +856,7 @@ def main():
             return
 
     elif entry == "ransac":
-        preprocessed_path = pick_preprocessed_file()
+        preprocessed_path = args.input if headless else pick_preprocessed_file()
         print(f"  Preprocessed input: {preprocessed_path}")
 
         paths = RunPaths.for_new_run(preprocessed_path)
@@ -815,7 +878,7 @@ def main():
             return
 
     else:  # "region"
-        picked = pick_run_folder()
+        picked = args.input if headless else pick_run_folder()
         print(f"  Picked folder: {picked}")
         run_folders = _resolve_run_folders(picked)
         print(f"  Resolved {len(run_folders)} run folder(s):")

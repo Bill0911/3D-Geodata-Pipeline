@@ -901,6 +901,7 @@ def recover_wall_points_iterative(walls, wall_plane_models, remaining,
                 walls[wall_idx] = walls[wall_idx] + recovered_cloud
                 iteration_recovered += n_recovered
                 walls_touched.add(wall_idx)
+                
 
         iter_done = iteration + 1
         total_recovered += int(iteration_recovered)

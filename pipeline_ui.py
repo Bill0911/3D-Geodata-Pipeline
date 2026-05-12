@@ -138,7 +138,7 @@ class Reporter:
             "",
             f"    [bold {T}]░░░░░░░░░░░░░░░░░░░░░░[/bold {T}]",
             "",
-            f"        [bold {T}]E M I T - I T[/bold {T}]",
+            f"        [bold {T}]E M I T - L A B[/bold {T}]",
             f"   [dim]3D Segmentation Pipeline[/dim]",
             "",
             f"    [bold {T}]░░░░░░░░░░░░░░░░░░░░░░[/bold {T}]",
