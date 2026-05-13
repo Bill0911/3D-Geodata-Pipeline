@@ -225,16 +225,37 @@ async def _run_job(job_id: str, req: JobRequest) -> None:
         return
 
     log_path = os.path.join(_SERVICE_LOG_DIR, f"{job_id}.log")
-    with open(log_path, "w") as log_f:
-        log_f.write(f"# command: {' '.join(cmd)}\n")
-        log_f.write(f"# expected result: {expected_result}\n\n")
+    # Open the log in **binary** mode so the subprocess can dup() its fd and
+    # write raw UTF-8 bytes through it without going through Python's text
+    # encoding layer. This is critical on Windows: without this, the pipe
+    # defaults to cp1252 and pipeline output like `●` (U+25CF, used in
+    # pipeline_ui.py) raises UnicodeEncodeError, aborting the pipeline with
+    # exit code 1 even though the actual processing logic is fine.
+    with open(log_path, "wb") as log_f:
+        header = (
+            f"# command: {' '.join(cmd)}\n"
+            f"# expected result: {expected_result}\n\n"
+        ).encode("utf-8")
+        log_f.write(header)
         log_f.flush()
+
+        # Force the subprocess to emit UTF-8 on stdout/stderr regardless of
+        # the host's locale. ``PYTHONIOENCODING`` covers Python's standard
+        # streams; ``PYTHONUTF8=1`` enables Python 3.7+ UTF-8 mode globally
+        # (locale, filesystem encoding, defaults). Together they make rich's
+        # Unicode output survive the pipe on Windows hosts.
+        env = {
+            **os.environ,
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8":       "1",
+        }
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=log_f,
             stderr=asyncio.subprocess.STDOUT,
             cwd=_ROOT,
+            env=env,
         )
         returncode = await proc.wait()
 
