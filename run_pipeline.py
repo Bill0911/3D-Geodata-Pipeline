@@ -88,8 +88,8 @@ BRAND_STYLE = Style([
 # ── Param save / load ─────────────────────────────────────────────────────────
 
 _PARAM_KEYS = [
-    "voxel_size", "mad_multiplier", "planarity_quantile",
-    "kdtree_workers", "max_voxel_points", "region_growing_mode",
+    "voxel_size", "std_multiplier", "consistency_threshold",
+    "region_growing_mode",
 ]
 
 def _save_params(paths: "RunPaths | None", run_folders: list, params: dict):
@@ -169,20 +169,18 @@ def _ask_float(label: str, default: float, lo: float, hi: float) -> float:
 
 def prompt_tune_preprocessing(cfg: PreprocessingConfig, n_raw: int) -> dict:
     """Surface key preprocessing knobs in tune mode. Returns param dict."""
-    from preprocessing.base import voxel_size_for_point_count
-
-    bracket_voxel = voxel_size_for_point_count(n_raw)
     reporter.info(
-        f"Bracket default for {n_raw:,} pts → voxel={bracket_voxel*1000:.1f}mm. "
+        f"Defaults for {n_raw:,} pts → voxel={cfg.voxel_size*1000:.1f}mm, "
+        f"std_mult={cfg.std_multiplier}, consistency={cfg.consistency_threshold}. "
         f"Override below or press Enter to accept."
     )
 
-    voxel  = _ask_float("Voxel size (m)",         bracket_voxel, 0.010, 0.200)
-    mad    = _ask_float("MAD multiplier",          cfg.mad_multiplier, 1.0, 6.0)
-    planar = _ask_float("Planarity quantile",      cfg.planarity_quantile, 0.01, 0.40)
+    voxel       = _ask_float("Voxel size (m)",          cfg.voxel_size,           0.010, 0.200)
+    std_mult    = _ask_float("SOR std multiplier",      cfg.std_multiplier,       1.7,   5.0)
+    consistency = _ask_float("Normal consistency thr.", cfg.consistency_threshold, 0.0,  1.0)
 
-    return {"voxel_size": voxel, "mad_multiplier": mad,
-            "planarity_quantile": planar}
+    return {"voxel_size": voxel, "std_multiplier": std_mult,
+            "consistency_threshold": consistency}
 
 
 # ── Stages ────────────────────────────────────────────────────────────────────
@@ -215,16 +213,11 @@ def stage_preprocessing(file_path: str, interactive: bool,
 
         # Apply param overrides (from tune prompt or loaded JSON)
         if "voxel_size" in overrides:
-            cfg.voxel_size   = overrides["voxel_size"]
-            cfg.adaptive_voxel = False          # user-specified: skip bracket
-        if "mad_multiplier" in overrides:
-            cfg.mad_multiplier = overrides["mad_multiplier"]
-        if "planarity_quantile" in overrides:
-            cfg.planarity_quantile = overrides["planarity_quantile"]
-        if "kdtree_workers" in overrides:
-            cfg.kdtree_workers = overrides["kdtree_workers"]
-        if "max_voxel_points" in overrides:
-            cfg.max_voxel_points = overrides["max_voxel_points"]
+            cfg.voxel_size = overrides["voxel_size"]
+        if "std_multiplier" in overrides:
+            cfg.std_multiplier = overrides["std_multiplier"]
+        if "consistency_threshold" in overrides:
+            cfg.consistency_threshold = overrides["consistency_threshold"]
 
         if not check_cloud_density(file_path, cfg, interactive=interactive):
             sys.exit(1)
@@ -902,12 +895,10 @@ def main():
 
     # Collect final params and save
     final_params = {
-        "voxel_size":          overrides.get("voxel_size", None),
-        "mad_multiplier":      overrides.get("mad_multiplier", 3.0),
-        "planarity_quantile":  overrides.get("planarity_quantile", 0.10),
-        "kdtree_workers":      overrides.get("kdtree_workers", -1),
-        "max_voxel_points":    overrides.get("max_voxel_points", 4_000_000),
-        "region_growing_mode": final_rg_mode,
+        "voxel_size":            overrides.get("voxel_size", None),
+        "std_multiplier":        overrides.get("std_multiplier", None),
+        "consistency_threshold": overrides.get("consistency_threshold", None),
+        "region_growing_mode":   final_rg_mode,
     }
     _save_params(paths, run_folders, final_params)
 

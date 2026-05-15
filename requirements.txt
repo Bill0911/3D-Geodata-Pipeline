@@ -9,3 +9,11 @@ laspy[lazrs]
 pytest
 questionary
 rich
+
+# Extra dependencies for pipeline_service.py only.
+# Install on top of requirements.txt when running the HTTP wrapper:
+
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.5
+httpx>=0.27          # required by fastapi.testclient.TestClient (tests only)

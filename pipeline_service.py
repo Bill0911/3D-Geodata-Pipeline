@@ -70,8 +70,8 @@ from pipeline_paths import RunPaths
 # Param keys that ``run_pipeline.py`` knows how to consume via ``--params``.
 # Mirrors ``_PARAM_KEYS`` in run_pipeline.py — keep in sync if that list grows.
 _PARAM_KEYS = {
-    "voxel_size", "mad_multiplier", "planarity_quantile",
-    "kdtree_workers", "max_voxel_points", "region_growing_mode",
+    "voxel_size", "std_multiplier", "consistency_threshold",
+    "region_growing_mode",
 }
 
 # Where per-job subprocess stdout/stderr is captured. Service deployments
@@ -95,12 +95,14 @@ class ProcessingOptions(BaseModel):
         description="Room splitter. Matches SegmentationConfig defaults.",
     )
     voxel_size: Optional[float] = Field(
-        None, description="Override voxel size in metres. None = bracket auto-pick."
+        None, description="Override voxel size in metres. None = strategy default."
     )
-    mad_multiplier: Optional[float] = None
-    planarity_quantile: Optional[float] = None
-    kdtree_workers: Optional[int] = None
-    max_voxel_points: Optional[int] = None
+    std_multiplier: Optional[float] = Field(
+        None, description="SOR std multiplier. Do not set below 1.7 (strips ceilings)."
+    )
+    consistency_threshold: Optional[float] = Field(
+        None, description="Normal consistency threshold (0–1)."
+    )
 
 
 class JobRequest(BaseModel):
