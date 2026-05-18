@@ -1,7 +1,0 @@
-# Extra dependencies for pipeline_service.py only.
-# Install on top of requirements.txt when running the HTTP wrapper:
-#     pip install -r requirements.txt -r requirements-service.txt
-fastapi>=0.110
-uvicorn[standard]>=0.27
-pydantic>=2.5
-httpx>=0.27          # required by fastapi.testclient.TestClient (tests only)

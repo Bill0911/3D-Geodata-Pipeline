@@ -2043,6 +2043,39 @@ def _postprocess_rooms(room_labels, n_regions, combined_barrier, grid_res, confi
     return room_labels, valid_regions, discarded_regions
 
 
+def _grid_mask_to_boundary_3d(room_grid_mask, origin, grid_res,
+                              floor_height, vertical_axis, horiz_axes):
+    """Trace a room's true outline from its grid mask and return a closed
+    3D polygon ring (outer boundary) plus any inner rings (holes).
+
+    Returns (outer_ring, holes) where each ring is a list of [x, y, z]
+    points on the floor plane. Empty lists if the mask has no contour.
+    """
+    from skimage import measure
+    contours = measure.find_contours(room_grid_mask.astype(float), 0.5)
+    if not contours:
+        return [], []
+
+    # Cell-center convention matches grid_cells_to_2d_points (bbox/centroid),
+    # so boundary_3d aligns symmetrically with bbox_3d (half-cell extension
+    # on each side from the union of cell squares).
+    def to_3d_ring(contour):
+        ring = []
+        for r, c in contour:
+            x = origin[0] + (c + 0.5) * grid_res
+            y = origin[1] + (r + 0.5) * grid_res
+            p = [0.0, 0.0, 0.0]
+            p[horiz_axes[0]] = round(float(x), 3)
+            p[horiz_axes[1]] = round(float(y), 3)
+            p[vertical_axis] = round(float(floor_height), 3)
+            ring.append(p)
+        return ring
+
+    rings = [to_3d_ring(c) for c in contours]
+    rings.sort(key=len, reverse=True)
+    return rings[0], rings[1:]
+
+
 def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
                         ceiling_points, grid_res, grid_info, config,
                         floor_height=0.0, vertical_axis=2, horiz_axes=(0, 1)):
@@ -2078,13 +2111,18 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             (float(bbox_max[0]), float(bbox_max[1])),
             (float(bbox_max[0]), float(bbox_min[1])),
         ]
-        corners_3d = []
+        bbox_3d = []
         for u, v in corners_2d:
             c = [0.0, 0.0, 0.0]
             c[horiz_axes[0]] = round(u, 3)
             c[horiz_axes[1]] = round(v, 3)
             c[vertical_axis] = round(float(floor_height), 3)
-            corners_3d.append(c)
+            bbox_3d.append(c)
+
+        boundary_3d, holes_3d = _grid_mask_to_boundary_3d(
+            room_grid_mask, origin, grid_res,
+            floor_height, vertical_axis, horiz_axes,
+        )
 
         room_info = {
             'room_id': room_idx,
@@ -2099,7 +2137,9 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             'width_m': round(float(bbox_max[0] - bbox_min[0]), 2),
             'depth_m': round(float(bbox_max[1] - bbox_min[1]), 2),
             'floor_z': round(float(floor_height), 3),
-            'corners_3d': corners_3d,
+            'bbox_3d': bbox_3d,
+            'boundary_3d': boundary_3d,
+            'holes_3d': holes_3d,
         }
         rooms_data.append(room_info)
 
