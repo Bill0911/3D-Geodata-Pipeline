@@ -3,7 +3,7 @@ Contract tests for pipeline_service.py.
 
 These tests verify the HTTP shape (status codes, response bodies, lifecycle
 transitions) without actually running the heavy 3D pipeline. The subprocess
-call inside ``_run_job`` is monkeypatched with a stub that fabricates a
+call inside ``_run_local_job`` is monkeypatched with a stub that fabricates a
 realistic merged ``_rooms.json`` so the post-completion path can be exercised.
 
 Requires
@@ -107,16 +107,41 @@ def _wait_for_status(client: TestClient, job_id: str, target: str,
     )
 
 
-# ── /health ─────────────────────────────────────────────────────────────────
+# ── liveness probes ─────────────────────────────────────────────────────────
 
-def test_health_returns_ok(client: TestClient):
-    r = client.get("/health")
+def test_root_returns_name_and_version(client: TestClient):
+    """``GET /`` is the public, unauthenticated liveness probe."""
+    r = client.get("/")
     assert r.status_code == 200
+    body = r.json()
+    assert "name" in body
+    assert "version" in body
+
+
+def test_health_requires_auth(client: TestClient, monkeypatch):
+    """``GET /health`` is auth-protected. Without ``APP_API_KEY`` set, the
+    server fails closed with 503; with it set, anonymous access is 403."""
+    monkeypatch.delenv("APP_API_KEY", raising=False)
+    assert client.get("/health").status_code == 503
+
+    monkeypatch.setenv("APP_API_KEY", "test-secret")
+    assert client.get("/health").status_code == 403
+
+
+def test_health_returns_ok_with_auth(client: TestClient, monkeypatch):
+    """With a valid bearer the health route returns ``status=ok``. Azure is
+    unreachable in tests, so ``info.storage.status`` is ``down`` — but the
+    overall service status remains ``ok`` (storage is reported as a
+    dependency, not gating)."""
+    monkeypatch.setenv("APP_API_KEY", "test-secret")
+    r = client.get("/health", headers={"Authorization": "Bearer test-secret"})
+    assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "ok"
     assert "pipeline_root" in body
     assert body["jobs_total"] == 0
     assert body["jobs_running"] == 0
+    assert body["info"]["storage"]["status"] in ("up", "down")
 
 
 # ── /jobs validation ────────────────────────────────────────────────────────
@@ -142,10 +167,10 @@ def test_submit_rejects_region_without_directory(client: TestClient,
 
 def test_submit_accepts_valid_request(client: TestClient, fake_scan: Path,
                                        monkeypatch):
-    # Stub _run_job so we don't actually launch the pipeline.
+    # Stub _run_local_job so we don't actually launch the pipeline.
     async def _noop_run(job_id, req):
         pass
-    monkeypatch.setattr(pipeline_service, "_run_job", _noop_run)
+    monkeypatch.setattr(pipeline_service, "_run_local_job", _noop_run)
 
     r = client.post("/jobs", json={
         "file_path": str(fake_scan),
@@ -176,10 +201,10 @@ def test_get_unknown_job_returns_404(client: TestClient):
 
 def test_results_returns_409_while_running(client: TestClient, fake_scan: Path,
                                             monkeypatch):
-    # Make _run_job hang so we can observe a 'queued/running' job.
+    # Make _run_local_job hang so we can observe a 'queued/running' job.
     async def _hang(job_id, req):
         await asyncio.sleep(10)
-    monkeypatch.setattr(pipeline_service, "_run_job", _hang)
+    monkeypatch.setattr(pipeline_service, "_run_local_job", _hang)
 
     submit = client.post("/jobs", json={
         "file_path": str(fake_scan), "start_from": "preprocess",
@@ -321,12 +346,10 @@ def test_options_become_params_file(tmp_path: Path):
 
 
 def test_build_command_includes_params_when_overrides_present():
-    req = pipeline_service.JobRequest(
-        file_path="/tmp/whatever.ply",
-        start_from="preprocess",
-        options=pipeline_service.ProcessingOptions(voxel_size=0.03),
+    options = pipeline_service.ProcessingOptions(voxel_size=0.03)
+    cmd = pipeline_service._build_command(
+        "xyz", "/tmp/whatever.ply", "preprocess", options,
     )
-    cmd = pipeline_service._build_command("xyz", req)
     assert "--input" in cmd
     assert "--start-from" in cmd
     assert "preprocess" in cmd
@@ -339,7 +362,7 @@ def test_delete_completed_job(client: TestClient, fake_scan: Path, monkeypatch):
     async def _noop(job_id, req):
         # Mark done synchronously
         pipeline_service._JOBS[job_id]["status"] = "done"
-    monkeypatch.setattr(pipeline_service, "_run_job", _noop)
+    monkeypatch.setattr(pipeline_service, "_run_local_job", _noop)
 
     r = client.post("/jobs", json={
         "file_path": str(fake_scan), "start_from": "preprocess",
@@ -357,7 +380,7 @@ def test_cannot_delete_running_job(client: TestClient, fake_scan: Path,
     async def _hang(job_id, req):
         pipeline_service._JOBS[job_id]["status"] = "running"
         await asyncio.sleep(10)
-    monkeypatch.setattr(pipeline_service, "_run_job", _hang)
+    monkeypatch.setattr(pipeline_service, "_run_local_job", _hang)
 
     r = client.post("/jobs", json={
         "file_path": str(fake_scan), "start_from": "preprocess",

@@ -1,0 +1,29 @@
+# Self-contained Azurite for end-to-end testing of pipeline_service.py.
+#
+# The Potree processing service expects amp2-backend to provide Azurite, but
+# when iterating on the pipeline alone we don't want to pull in that whole
+# stack. This file spins up just Azurite's blob service so ``tools/e2e_blob_
+# test.py`` has somewhere to upload to.
+#
+# Usage:
+#   docker compose -f docker-compose.test.yml up -d azurite
+#   docker compose -f docker-compose.test.yml down -v   # also wipes blob data
+
+services:
+  azurite:
+    container_name: azurite-pipeline-e2e
+    image: mcr.microsoft.com/azure-storage/azurite
+    restart: unless-stopped
+    command:
+      - azurite-blob
+      - --blobHost
+      - 0.0.0.0
+      - --skipApiVersionCheck
+      - --disableTelemetry
+    ports:
+      - "10000:10000"   # blob service
+    volumes:
+      - azurite_data:/data
+
+volumes:
+  azurite_data:

@@ -16,4 +16,6 @@ rich
 fastapi>=0.110
 uvicorn[standard]>=0.27
 pydantic>=2.5
-httpx>=0.27          # required by fastapi.testclient.TestClient (tests only)
+httpx>=0.27                 # used by main_backend.py for the on-end callback (and by fastapi.testclient.TestClient)
+azure-storage-blob>=12.19   # used by azure_blob.py for source download / result upload / source delete
+tenacity>=8.2               # exponential-backoff retry for the on-end callback
