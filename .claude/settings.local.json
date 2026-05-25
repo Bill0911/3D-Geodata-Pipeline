@@ -150,7 +150,9 @@
       "Bash(/mnt/c/WINDOWS/py.exe -c \"import matplotlib, numpy; print\\('matplotlib', matplotlib.__version__, 'numpy', numpy.__version__\\)\")",
       "Bash(grep -v \"^[+-][[:space:]]*$\")",
       "Bash(python -c \"import ast; ast.parse\\(open\\('segmentation/region_growing.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")",
-      "Bash(/mnt/c/WINDOWS/py.exe *)"
+      "Bash(/mnt/c/WINDOWS/py.exe *)",
+      "Bash(ls -la STATUS* status*)",
+      "Bash(find . -maxdepth 2 -iname 'status*.md')"
     ]
   },
   "prefersReducedMotion": false

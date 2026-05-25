@@ -3,6 +3,10 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# AI Agent Environments
+.claude/
+.agents/
+
 # C extensions
 *.so
 

@@ -1,0 +1,6 @@
+wsl -d Ubuntu
+python3 -m venv ~/pipeline-env
+source ~/pipeline-venv/bin/activate
+cd path_to_pipeline_service
+uvicorn pipeline_service: app --host 0.0.0.0 --port 8000
+

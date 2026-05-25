@@ -1,0 +1,16 @@
+Work Summary - Monday, May 18, 2026
+
+1. Room Geometry Enhancements:
+   - Significantly upgraded the room segmentation output in `_rooms.json` by replacing simple bounding box corners with true geometric outlines.
+   - Introduced `boundary_3d` (closed outer polygon) and `holes_3d` (interior holes) for each room, enabling accurate rendering of non-rectangular and complex room shapes.
+   - Retained the axis-aligned bounding box as `bbox_3d` for standard layout purposes.
+
+2. Validation and Visualization Tooling:
+   - Developed `tests/validate_boundary_3d.py` to perform geometric sanity checks and cross-validate polygon areas (via Shoelace formula) against grid-based area measurements.
+   - Created `tests/visualize_boundary_3d.py` to generate side-by-side overlays of the new 3D boundaries against room maps for visual verification.
+
+3. Repository Maintenance:
+   - Cleaned up redundant dependency files by removing `requirements-service.txt`, consolidating all requirements into the main configuration.
+   - Updated project logs and settings to reflect the new geometry data structures.
+
+4. Continued finalizing the Preprocessing chapter in the pipeline report

@@ -1,11 +1,6 @@
 # Files to ignore during context exploration
 # Reduces token usage by skipping unnecessary files
 
-# Third-party system configs
-.gemini/
-GEMINI.md
-AGENTS.md
-
 # Licensing (already understood)
 LICENSE
 README.md
@@ -23,3 +18,5 @@ __pycache__/
 *.ply
 output/
 run_*/
+
+.agents/

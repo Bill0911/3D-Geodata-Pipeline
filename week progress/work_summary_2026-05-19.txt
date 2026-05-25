@@ -1,0 +1,24 @@
+Work Summary - Tuesday, May 19, 2026
+
+1. Pipeline Service - Blob Mode (Production Integration Path):
+   - Built the Azure-backed integration so the AMP2 platform can trigger the pipeline over HTTP, mirroring the Potree service's contract.
+   - Added `POST /hooks/new-segmentation-job` (Bearer + IP-whitelist auth): downloads the scan from Azure Blob Storage, runs all four stages, uploads `<base>_rooms.json` back to the same container/prefix, deletes the source blob, and POSTs an on-end callback to `${MAIN_BACKEND_ENDPOINT}/segmentation-service/hooks/on-end`.
+   - New modules: `azure_blob.py` (streaming download/upload/delete) and `main_backend.py` (callback with tenacity exponential-backoff retry; no-op when endpoint unset).
+   - Added `GET /` (public probe), `GET /queue/info`, and upgraded `GET /health` with live Azure storage status. Preserved the existing local-mode `/jobs` API untouched for dev/CLI use.
+   - Dependencies: added `azure-storage-blob` and `tenacity`.
+
+2. Room-Map PNG Upload:
+   - Blob mode now uploads room-map PNGs alongside the JSON (`<base>_room_map.png`, `<base>_storey_N_room_map.png`) as best-effort artifacts - failures are recorded in the job's `warning` field but never fail the job.
+   - Driver downloads PNGs alongside the rooms.json.
+
+3. End-to-End Testing:
+   - Stood up the full blob-mode flow locally: Azurite (via npm `azurite-blob`) + pipeline service + mock backend + driver.
+   - New test tooling: `tools/mock_backend.py` (stand-in for amp2-backend's on-end receiver), `tools/e2e_blob_test.py` (upload -> submit -> poll callback -> verify/download result), `docker-compose.test.yml` (self-contained Azurite).
+   - Verified the entire contract works end-to-end: auth, blob I/O, subprocess launch, callback delivery, passthrough fields, PNG upload/download.
+   - Note: Azurite needs connection string `UseDevelopmentStorage=true` (the long explicit string hit AuthorizationFailure).
+   - Updated SERVICE.md to document both modes; fixed stale `ProcessingOptions` keys; fixed unit tests for the auth-protected `/health` and the new `_build_command` signature.
+
+4. Platform Integration Analysis (blocker identified):
+   - Read the backend team's `amp2-processing-service` repo in full. Confirmed it is a Potree converter that never calls our pipeline - its only outbound HTTP is a callback to a sibling repo, `amp2-backend`.
+   - Concluded the pipeline and the Potree service are siblings, both downstream of `amp2-backend` (the orchestrator we do not have access to). The code that calls our pipeline must live in `amp2-backend`.
+   - Next step: ask the backend team for the wire contract (which endpoint they will call, payload, expected response) rather than full repo access. Fallback options: add a pipeline-client module into `amp2-processing-service`, or build a thin stand-in orchestrator. Keep our API standalone + documented regardless.
