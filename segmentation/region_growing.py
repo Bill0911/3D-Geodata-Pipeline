@@ -2124,6 +2124,18 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             floor_height, vertical_axis, horiz_axes,
         )
 
+        # Output-side polygon simplification (RDP + optional Manhattan snap).
+        # Drives down rooms.json size while preserving corners and area.
+        from segmentation.boundary_simplify import (
+            simplify_room_polygon, ring_to_2d,
+        )
+        boundary_3d, holes_3d = simplify_room_polygon(
+            boundary_3d, holes_3d,
+            tolerance_m=config.boundary_simplify_tolerance_m,
+            snap_deg=config.boundary_orthogonal_snap_deg,
+            area_tol=config.boundary_area_tolerance,
+        )
+
         room_info = {
             'room_id': room_idx,
             'region_label': int(region_id),
@@ -2138,9 +2150,13 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             'depth_m': round(float(bbox_max[1] - bbox_min[1]), 2),
             'floor_z': round(float(floor_height), 3),
             'bbox_3d': bbox_3d,
-            'boundary_3d': boundary_3d,
-            'holes_3d': holes_3d,
         }
+        if config.boundary_emit_2d:
+            room_info['boundary_2d'] = ring_to_2d(boundary_3d)
+            room_info['holes_2d'] = [ring_to_2d(h) for h in holes_3d]
+        else:
+            room_info['boundary_3d'] = boundary_3d
+            room_info['holes_3d'] = holes_3d
         rooms_data.append(room_info)
 
     return rooms_data

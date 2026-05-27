@@ -612,7 +612,7 @@ def merge_rooms_json(per_storey_paths: List[str], *, scan_name: str,
     storeys_out.sort(key=lambda s: s["storey_index"])
 
     merged = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",  # 2.0: rooms emit boundary_2d/holes_2d + floor_z (was boundary_3d/holes_3d)
         "scan_name": scan_name,
         "run_timestamp": run_timestamp,
         "n_storeys": len(storeys_out),

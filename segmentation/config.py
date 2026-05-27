@@ -170,3 +170,17 @@ class SegmentationConfig:
     # doorways even when their surrounding walls were missed upstream.
     watershed_force_merge_saddle_m: float = 0.30
     watershed_force_merge_dir_max: float = 0.50
+
+    # ── Boundary simplification (output-side; affects rooms.json only) ──
+    # Reduces per-room polygon vertex counts before serialization. Two
+    # independent dials: RDP tolerance shrinks the polygon; Manhattan snap
+    # straightens near-orthogonal walls onto a data-driven dominant axis.
+    # area_tolerance acts as a safety guard: any ring whose simplified-vs-
+    # original area drifts beyond this fraction falls back to the unsimplified
+    # ring (logged), so noisy non-Manhattan rooms never silently corrupt.
+    # boundary_emit_2d=True drops the redundant per-vertex z (constant per
+    # room = floor_z) and emits boundary_2d / holes_2d instead.
+    boundary_simplify_tolerance_m: float = 0.05   # 0.0 disables RDP
+    boundary_orthogonal_snap_deg: float = 0.0     # 0.0 disables snap; try 8.0
+    boundary_area_tolerance: float = 0.02         # max allowed area drift per ring
+    boundary_emit_2d: bool = True                 # drop redundant z, emit *_2d
