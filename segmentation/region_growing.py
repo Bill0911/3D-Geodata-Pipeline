@@ -2304,31 +2304,48 @@ def _save_room_map(rooms_data, valid_regions, room_labels, combined_barrier,
     ax.set_aspect('equal')
     ax.grid(True, alpha=0.2, linewidth=0.5)
 
-    #Diagnostic envelope
+    # Schema-2.0 boundary_2d overlay (replaces the legacy diagnostic panel).
+    # Shows the simplified room outlines that are actually written to rooms.json,
+    # with a dot on every retained vertex so corner-survival is visible at a
+    # glance. Uses the same per-room color as the room map for cross-reference.
     ax2 = axes[1]
-    envelope_display = np.zeros((*envelope_filled.shape, 4))
-    envelope_display[envelope_filled] = [0.9, 0.9, 0.9, 0.5]
-    envelope_display[floor_seed & envelope_filled] = [0.7, 1.0, 0.7, 0.5]
-    envelope_display[walkable_grid] = [0.4, 0.8, 0.4, 0.6]
-    envelope_display[combined_barrier] = [0.2, 0.2, 0.2, 0.9]
-    envelope_display[floor_grid] = [0.0, 0.6, 0.0, 0.8]
+    total_v = 0
+    for room_info in rooms_data:
+        rid = room_info['room_id']
+        color = cmap_list[rid] if rid < len(cmap_list) else '#888888'
+        outer = room_info.get('boundary_2d')
+        holes = room_info.get('holes_2d', [])
+        if outer is None:  # emit_2d=False path
+            b3d = room_info.get('boundary_3d', [])
+            outer = [[p[0], p[1]] for p in b3d]
+            holes = [[[p[0], p[1]] for p in h] for h in room_info.get('holes_3d', [])]
+        if not outer or len(outer) < 3:
+            continue
+        total_v += len(outer) + sum(len(h) for h in holes)
+        ax2.add_patch(mpatches.Polygon(outer, closed=True, facecolor=color,
+                                       edgecolor='black', linewidth=1.2, alpha=0.35))
+        xs, ys = zip(*outer)
+        ax2.plot(xs, ys, 'o', color='black', markersize=2.8, zorder=4)
+        for h in holes:
+            if len(h) < 3:
+                continue
+            ax2.add_patch(mpatches.Polygon(h, closed=True, facecolor='white',
+                                           edgecolor='red', linewidth=1.0, zorder=5))
+            hxs, hys = zip(*h)
+            ax2.plot(hxs, hys, 'o', color='red', markersize=2.0, zorder=6)
+        cx, cy = room_info['centroid']
+        ax2.annotate(f"R{rid}\n{room_info['area_m2']:.1f} m2\n{len(outer)}v",
+                     xy=(cx, cy), fontsize=8, fontweight='bold',
+                     color='black', ha='center', va='center',
+                     bbox=dict(boxstyle='round,pad=0.3', facecolor='white',
+                               alpha=0.85, edgecolor=color, linewidth=1.2),
+                     zorder=7)
 
-    ax2.imshow(envelope_display, origin='lower', extent=img_extent,
-               interpolation='nearest')
-    diag_patches = [
-        mpatches.Patch(color=[0.9, 0.9, 0.9], label='Structural envelope'),
-        mpatches.Patch(color=[0.7, 1.0, 0.7], label='Floor seed region'),
-        mpatches.Patch(color=[0.4, 0.8, 0.4], label='Walkable (rooms)'),
-        mpatches.Patch(color=[0.2, 0.2, 0.2], label='All barriers'),
-        mpatches.Patch(color=[0.0, 0.6, 0.0], label='Raw floor points'),
-    ]
-    ax2.legend(handles=diag_patches, loc='upper left',
-               bbox_to_anchor=(0, -0.02), borderaxespad=0,
-               ncol=2, fontsize=7,
-               framealpha=0.9, title='Diagnostic', title_fontsize=9)
+    ax2.set_xlim(img_extent[0], img_extent[1])
+    ax2.set_ylim(img_extent[2], img_extent[3])
     ax2.set_xlabel(f'{axis_labels[0]} (m)', fontsize=10)
     ax2.set_ylabel(f'{axis_labels[1]} (m)', fontsize=10)
-    ax2.set_title('Diagnostic: Envelope -> Barriers -> Walkable',
+    ax2.set_title(f'Schema 2.0 boundary_2d (RDP-simplified)  --  {total_v} vertices total',
                   fontsize=12, fontweight='bold')
     ax2.set_aspect('equal')
     ax2.grid(True, alpha=0.2, linewidth=0.5)
