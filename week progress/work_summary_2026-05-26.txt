@@ -1,0 +1,5 @@
+Work Summary - Tuesday, May 26, 2026
+
+1. Reported Setup steps, finalized the runbook, continued testing and reporting the connection of Potree and Pipeline service with Redis and Azurite. 
+
+2. Edited and finalized internship video.

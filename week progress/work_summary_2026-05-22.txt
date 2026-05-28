@@ -1,4 +1,0 @@
-Work Summary - Friday, May 22, 2026
-
-1. Cleaned up the repository, code quality checked across modules in refined Potree service
-2. Continued updating the pipeline report (Chapter RANSAC)

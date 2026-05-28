@@ -2134,6 +2134,11 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             tolerance_m=config.boundary_simplify_tolerance_m,
             snap_deg=config.boundary_orthogonal_snap_deg,
             area_tol=config.boundary_area_tolerance,
+            regularize_enabled=config.boundary_regularize_enabled,
+            regularize_inlier_band_m=config.boundary_regularize_inlier_band_m,
+            regularize_angle_tol_deg=config.boundary_regularize_angle_tol_deg,
+            regularize_min_line_length_m=config.boundary_regularize_min_line_length_m,
+            regularize_snap_deg=config.boundary_regularize_snap_deg,
         )
 
         room_info = {

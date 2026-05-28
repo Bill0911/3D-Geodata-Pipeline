@@ -1,0 +1,13 @@
+Work Summary - Wednesday, May 27, 2026
+
+1. Room Boundary Simplification (RDP + Manhattan Snap):
+   - Built a brand new polygon simplification module (segmentation/boundary_simplify.py) to clean up room boundaries in rooms.json. This reduces vertex counts by ~85% (e.g., 3102 down to 447 vertices on the office scan) while keeping room shapes and areas highly accurate (within 2%).
+   - Added a data-driven "Manhattan snap" (orthogonal snapping) to automatically align walls along the room's dominant axes so they look square and neat rather than crooked.
+   - Updated the JSON output schema to "2.0", now emitting 2D boundaries (boundary_2d and holes_2d) instead of 3D, and updated _visualize_boundary3d.py to be backwards-compatible/schema-tolerant.
+   - Added new configurable options in segmentation/config.py (simplification tolerance, snap angle, area-drift fallback guards, and a 2D-only emit flag).
+   - Wrote three analysis prototypes (tests/prototype_boundary_simplify.py, prototype_boundary_render.py, and prototype_boundary_snap.py) to verify point counts, check area drift, and generate comparison PNGs.
+
+2. Room Map Preview Overlay:
+   - Replaced the middle diagnostic panel of the room map PNG image inside segmentation/region_growing.py to display the new simplified boundaries, showing dots on the retained vertices and room labels (ID, area, point count).
+   - This allows reviewers to visually inspect boundary reduction directly from the PNG without needing to open the raw JSON.
+   - Created tests/preview_new_room_map.py to easily test and composite this new layout without having to re-run the entire heavy segmentation pipeline.

@@ -1,7 +1,0 @@
-Work Summary - Wednesday, May 20, 2026
-
-1. Further research on pipeline-platform integration. Received a repo of system service from the backend team, this rises some technical questions relate to the system design as the repo is not the main backend which supposes to handle services of different components. This repo is currently being studied to give an exact verdict about whether it is the right service I'm looking for.
-
-2. Continued writing and testing pipeline service with mock tests.
-
-3. Continued updating the pipeline report (RANSAC chapter)

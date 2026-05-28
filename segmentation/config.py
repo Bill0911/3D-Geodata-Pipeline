@@ -181,6 +181,16 @@ class SegmentationConfig:
     # boundary_emit_2d=True drops the redundant per-vertex z (constant per
     # room = floor_z) and emits boundary_2d / holes_2d instead.
     boundary_simplify_tolerance_m: float = 0.05   # 0.0 disables RDP
-    boundary_orthogonal_snap_deg: float = 0.0     # 0.0 disables snap; try 8.0
+    boundary_orthogonal_snap_deg: float = 8.0     # 0.0 disables snap
+    # Hybrid line-regularization (greedy line-RANSAC + axis snap +
+    # corner-intersection). When ``boundary_regularize_enabled`` is True it
+    # takes precedence over the legacy snap stage. Designed for
+    # ``find_contours``-sourced room polygons where ~50% of edges are 45°
+    # staircase artifacts that legacy snap cannot collapse.
+    boundary_regularize_enabled: bool = True
+    boundary_regularize_inlier_band_m: float = 0.15        # ≈ 1.5x grid_res
+    boundary_regularize_angle_tol_deg: float = 12.0        # angle bin tolerance
+    boundary_regularize_min_line_length_m: float = 0.50    # below = curve span
+    boundary_regularize_snap_deg: float = 12.0             # 0.0 disables axis snap
     boundary_area_tolerance: float = 0.02         # max allowed area drift per ring
     boundary_emit_2d: bool = True                 # drop redundant z, emit *_2d

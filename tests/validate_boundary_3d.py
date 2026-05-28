@@ -258,13 +258,45 @@ def run_tests(doc):
 # --- entry point ------------------------------------------------------------
 
 
+class _Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(2)
     path = Path(sys.argv[1])
     doc = json.loads(path.read_text(encoding="utf-8"))
-    fails = run_tests(doc)
+
+    report_path = path.with_name(path.stem + "_validate_boundary_3d.txt")
+    original_stdout = sys.stdout
+    with report_path.open("w", encoding="utf-8") as report_file:
+        sys.stdout = _Tee(original_stdout, report_file)
+        try:
+            fails = run_tests(doc)
+            print("\n" + "=" * 60)
+            print("Generating boundary overlay visualizations...")
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            try:
+                from visualize_boundary_3d import render_storey
+                scan_name = doc.get("scan_name", "scan")
+                for storey in doc.get("storeys", []):
+                    render_storey(storey, scan_name, path)
+            except Exception as e:
+                print(f"[warn] visualization step failed: {e}")
+        finally:
+            sys.stdout = original_stdout
+    print(f"\nReport written to: {report_path}")
     sys.exit(0 if fails == 0 else 1)
 
 
