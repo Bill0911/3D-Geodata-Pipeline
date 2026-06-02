@@ -288,8 +288,33 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
 
 | File | Contents |
 |------|----------|
-| `_rooms.json` | Per-room: area, centroid, bbox, outdoor flag; apartment totals; grid resolution; config |
+| `_rooms.json` | Per-room: area, centroid, bbox, outdoor flag; apartment totals; grid resolution; config; `world_offset` |
 | `_room_map.png` | 3-panel: final room map / diagnostic envelope / barrier breakdown |
+
+### Coordinate frame — `world_offset` (native vs centered)
+
+Preprocessing centers the cloud at the origin (`_center_cloud` subtracts the
+point-cloud mean). All grid math runs in this **centered** frame. At JSON
+emission, `_save_json` re-adds the centering offset so **every coordinate in
+`_rooms.json` is in the raw scan's native frame** (`native = centered + world_offset`)
+— the same frame the backend's LCC→LAZ→Potree path renders in, so room shapes
+align to the cloud with **no manual offset**.
+
+- The offset is captured at runtime in `preprocessing/base.py:_center_cloud`
+  (`self.world_offset`) and written as a sidecar `<base>_world_offset.npy` next
+  to `_preprocessed.ply`.
+- `region_growing._load_world_offset(run_folder)` locates that sidecar
+  (probes `stages/preprocessing/` at the storey level and its parent, plus
+  legacy flat). Missing sidecar → `[0,0,0]` (legacy/no-op, coords stay centered).
+- The transform is applied to a **deep copy** in `_offset_rooms_to_world`, so the
+  `_room_map.png` keeps plotting in the centered grid frame (its background grid
+  is centered). Only `_rooms.json` is shifted.
+- `world_offset` is recorded in both per-storey metadata and the merged
+  platform-facing JSON for backend verification. **Coordinates are already baked
+  — do not add it again downstream.**
+- Affected fields: `centroid`, `bbox_min/max`, `floor_z`, `bbox_3d`, `boundary_2d`,
+  `holes_2d` (or `boundary_3d`/`holes_3d`). `width_m`/`depth_m`/areas are
+  translation-invariant and unchanged.
 
 ### JSON Structure
 ```json
@@ -300,6 +325,7 @@ Rooms where less than 50% of cells overlap ceiling coverage are flagged outdoor.
   "outdoor_area_m2": 7.21,
   "n_rooms": 5,
   "grid_resolution_m": 0.035,
+  "world_offset": [4.845, -1.475, 0.682],
   "rooms": [
     {
       "room_id": 1,

@@ -22,6 +22,7 @@ import matplotlib.patches as mpatches
 from matplotlib.colors import ListedColormap
 from scipy import ndimage
 from scipy.spatial import ConvexHull, Delaunay, KDTree
+import glob
 import json
 import os
 import sys
@@ -656,6 +657,41 @@ def _load_inputs(run_folder, base_name):
         floor_pcd = raw_floor_pcd
 
     return floor_pcd, walls_pcd, plane_data
+
+
+def _load_world_offset(run_folder):
+    """Locate and load the preprocessing centering offset sidecar.
+
+    Preprocessing writes ``<base>_world_offset.npy`` next to the preprocessed
+    .ply (in the run's ``stages/preprocessing/`` dir). Re-adding this vector to
+    grid coordinates emits them in the raw scan's native frame instead of the
+    centered frame, so the backend no longer has to nudge shapes manually.
+
+    The preprocessing dir lives at the *run* level, not per-storey, so we probe
+    both the storey-local layout (single-storey) and the parent (multi-storey),
+    plus the legacy flat layout. Returns a length-3 ``np.ndarray`` (zeros when
+    no sidecar is found — e.g. legacy runs predating this feature).
+    """
+    candidates = [
+        os.path.join(run_folder, "stages", "preprocessing"),                  # single-storey new
+        os.path.join(os.path.dirname(run_folder), "stages", "preprocessing"), # multi-storey new
+        run_folder,                                                           # legacy flat
+        os.path.dirname(run_folder),
+    ]
+    for d in candidates:
+        hits = glob.glob(os.path.join(d, "*_world_offset.npy"))
+        if hits:
+            try:
+                offset = np.asarray(np.load(hits[0]), dtype=float).reshape(3)
+                print(f"  World offset loaded: {os.path.basename(hits[0])} "
+                      f"= [{offset[0]:.3f}, {offset[1]:.3f}, {offset[2]:.3f}]")
+                return offset
+            except Exception as e:
+                print(f"  WARNING: failed to read {hits[0]}: {e}")
+                break
+    print("  World offset sidecar not found — emitting centered coordinates "
+          "(world_offset = 0).")
+    return np.zeros(3)
 
 
 def _build_structural_envelope(floor_points, wall_points, horiz_axes):
@@ -2167,8 +2203,64 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
     return rooms_data
 
 
+def _offset_rooms_to_world(rooms_data, world_offset, horiz_axes,
+                           vertical_axis_name):
+    """Return a deep copy of ``rooms_data`` with the centering offset re-added
+    so every coordinate is in the raw scan's native frame.
+
+    ``rooms_data`` stays untouched (the room-map PNG still needs the centered
+    frame). ``world_offset`` is a 3-vector indexed by world axis; 2D fields
+    (centroid/bbox/boundary) carry the two horizontal components, ``floor_z``
+    carries the vertical component, and 3D fields carry the full vector.
+    Distances (``width_m``/``depth_m``) are translation-invariant and unchanged.
+    """
+    import copy
+    rooms_out = copy.deepcopy(rooms_data)
+    if world_offset is None:
+        return rooms_out
+
+    wo = np.asarray(world_offset, dtype=float)
+    if not np.any(wo):
+        return rooms_out
+
+    vert_axis = {'X': 0, 'Y': 1, 'Z': 2}[vertical_axis_name]
+    off_u = float(wo[horiz_axes[0]])
+    off_v = float(wo[horiz_axes[1]])
+    off_z = float(wo[vert_axis])
+
+    def shift_uv(pt):
+        return [round(float(pt[0]) + off_u, 3), round(float(pt[1]) + off_v, 3)]
+
+    def shift_xyz(pt):
+        return [round(float(pt[0]) + float(wo[0]), 3),
+                round(float(pt[1]) + float(wo[1]), 3),
+                round(float(pt[2]) + float(wo[2]), 3)]
+
+    for r in rooms_out:
+        if 'centroid' in r:
+            r['centroid'] = shift_uv(r['centroid'])
+        if 'bbox_min' in r:
+            r['bbox_min'] = shift_uv(r['bbox_min'])
+        if 'bbox_max' in r:
+            r['bbox_max'] = shift_uv(r['bbox_max'])
+        if 'floor_z' in r:
+            r['floor_z'] = round(float(r['floor_z']) + off_z, 3)
+        if 'bbox_3d' in r:
+            r['bbox_3d'] = [shift_xyz(p) for p in r['bbox_3d']]
+        if r.get('boundary_2d') is not None:
+            r['boundary_2d'] = [shift_uv(p) for p in r['boundary_2d']]
+        if r.get('holes_2d') is not None:
+            r['holes_2d'] = [[shift_uv(p) for p in h] for h in r['holes_2d']]
+        if r.get('boundary_3d') is not None:
+            r['boundary_3d'] = [shift_xyz(p) for p in r['boundary_3d']]
+        if r.get('holes_3d') is not None:
+            r['holes_3d'] = [[shift_xyz(p) for p in h] for h in r['holes_3d']]
+
+    return rooms_out
+
+
 def _save_json(rooms_data, run_folder, base_name, grid_res,
-               vertical_axis_name, horiz_axes, config):
+               vertical_axis_name, horiz_axes, config, world_offset=None):
     """Save room data as JSON."""
     total_area = sum(r['area_m2'] for r in rooms_data)
     indoor_area = sum(r['area_m2'] for r in rooms_data if not r['is_outdoor'])
@@ -2184,6 +2276,16 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
         except ValueError:
             storey_index = 1
 
+    # Re-add the preprocessing centering offset so emitted coordinates are in
+    # the raw scan's native frame (native = centered + world_offset) — what the
+    # backend renders. Done here (JSON boundary) rather than upstream so the
+    # room-map PNG keeps using the centered grid frame for its overlays.
+    rooms_out = _offset_rooms_to_world(rooms_data, world_offset,
+                                       horiz_axes, vertical_axis_name)
+    wo_meta = [round(float(v), 6) for v in
+               (np.zeros(3) if world_offset is None
+                else np.asarray(world_offset, dtype=float))]
+
     output_json = {
         'metadata': {
             'apartment': base_name,
@@ -2196,6 +2298,10 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
             'grid_resolution_m': round(float(grid_res), 4),
             'vertical_axis': vertical_axis_name,
             'horizontal_axes': ['XYZ'[a] for a in horiz_axes],
+            # Centering offset already baked into every coordinate below
+            # (native = centered + world_offset). Recorded for traceability so
+            # the backend can verify the frame without re-deriving it.
+            'world_offset': wo_meta,
             'parameters': {
                 'min_room_area_m2': config.min_room_area_m2,
                 'wall_closing_iters': config.wall_closing_iters,
@@ -2212,7 +2318,7 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
                 'voronoi_enabled': config.voronoi_enabled,
             },
         },
-        'rooms': rooms_data,
+        'rooms': rooms_out,
     }
 
     # Per-storey rooms.json is intermediate scratch — the orchestrator merges
@@ -2442,6 +2548,7 @@ def run_room_segmentation(run_folder, base_name, config=None):
         config = SegmentationConfig()
 
     floor_pcd, walls_pcd, plane_data = _load_inputs(run_folder, base_name)
+    world_offset = _load_world_offset(run_folder)
 
     ransac_threshold = plane_data['threshold']
     _ui(f"Loaded  floor {len(floor_pcd.points):,} pts · walls {len(walls_pcd.points):,} pts · thresh {ransac_threshold:.4f} m")
@@ -2655,7 +2762,7 @@ def run_room_segmentation(run_folder, base_name, config=None):
     # ── Save outputs ──
     json_path, total_area, indoor_area, outdoor_area = _save_json(
         rooms_data, run_folder, base_name, grid_res,
-        vertical_axis_name, horiz_axes, config
+        vertical_axis_name, horiz_axes, config, world_offset
     )
 
     # Merge voronoi barriers into bottleneck display for the room map

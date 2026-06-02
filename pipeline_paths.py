@@ -573,6 +573,7 @@ def merge_rooms_json(per_storey_paths: List[str], *, scan_name: str,
     storeys_out = []
     total_rooms = 0
     total_area = 0.0
+    world_offset = None
     for path in per_storey_paths:
         if not os.path.isfile(path):
             continue
@@ -580,6 +581,10 @@ def merge_rooms_json(per_storey_paths: List[str], *, scan_name: str,
             data = json.load(f)
         rooms = data.get("rooms", [])
         meta = data.get("metadata", {})
+        # All storeys derive from the same preprocessing pass, so they share
+        # one centering offset; capture the first one seen for the merged file.
+        if world_offset is None and meta.get("world_offset") is not None:
+            world_offset = meta["world_offset"]
         # Scrub the storey index/height range from filename if not in JSON
         storey_idx = meta.get("storey_index")
         if storey_idx is None:
@@ -618,6 +623,9 @@ def merge_rooms_json(per_storey_paths: List[str], *, scan_name: str,
         "n_storeys": len(storeys_out),
         "total_rooms": total_rooms,
         "total_area_m2": round(total_area, 4),
+        # Centering offset already baked into every room coordinate
+        # (native = centered + world_offset). Surfaced for backend verification.
+        "world_offset": world_offset if world_offset is not None else [0.0, 0.0, 0.0],
         "storeys": storeys_out,
     }
     os.makedirs(os.path.dirname(output_path), exist_ok=True)

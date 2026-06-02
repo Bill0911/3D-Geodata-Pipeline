@@ -228,6 +228,11 @@ class PreprocessingStrategy(ABC):
 
     def __init__(self, config: PreprocessingConfig = None):
         self.config = config or PreprocessingConfig()
+        # Translation subtracted by ``_center_cloud`` to move the cloud to the
+        # origin. Persisted next to the preprocessed .ply as a sidecar so the
+        # final stage can re-add it and emit coordinates in the raw scan's
+        # native frame (what the backend renders). Defaults to no-op.
+        self.world_offset = np.zeros(3)
 
     @abstractmethod
     def preprocess(self, file_path: str, output_path: str | None = None) -> str:
@@ -243,9 +248,17 @@ class PreprocessingStrategy(ABC):
     #  SHARED METHODS — called by both strategies
 
     def _center_cloud(self, pcd: o3d.geometry.PointCloud) -> o3d.geometry.PointCloud:
-        """Translate the point cloud so its center is at the origin."""
-        pcd_center = pcd.get_center()
+        """Translate the point cloud so its center is at the origin.
+
+        Records the subtracted center in ``self.world_offset`` so downstream
+        coordinates (room polygons in the final stage) can be shifted back
+        into the raw scan's native frame: ``native = centered + world_offset``.
+        """
+        pcd_center = np.asarray(pcd.get_center(), dtype=float)
         pcd.translate(-pcd_center)
+        self.world_offset = pcd_center.copy()
+        _ui(f"Centered — world_offset (native = centered + this): "
+            f"[{pcd_center[0]:.3f}, {pcd_center[1]:.3f}, {pcd_center[2]:.3f}]")
         return pcd
 
     def _statistical_outlier_removal(
@@ -365,5 +378,14 @@ class PreprocessingStrategy(ABC):
         o3d.io.write_point_cloud(output_path, pcd)
 
         _ui(f"Saved: {os.path.basename(output_path)}")
+
+        # Sidecar: the centering offset, so the final stage can emit room
+        # coordinates in the raw scan's native frame. Named off the preprocessed
+        # .ply base ("<base>_preprocessed.ply" → "<base>_world_offset.npy").
+        offset_base = os.path.basename(output_path).replace("_preprocessed.ply", "")
+        offset_path = os.path.join(os.path.dirname(output_path),
+                                   f"{offset_base}_world_offset.npy")
+        np.save(offset_path, np.asarray(self.world_offset, dtype=float))
+        _ui(f"Saved: {os.path.basename(offset_path)}")
 
         return output_path
