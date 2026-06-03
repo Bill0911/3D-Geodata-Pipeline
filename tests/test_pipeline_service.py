@@ -434,3 +434,54 @@ def test_concurrency_cap_bounds_in_flight_jobs(monkeypatch):
     assert asyncio.run(_drive(1)) == 1
     # cap = 3 → exactly three run concurrently when six are launched at once.
     assert asyncio.run(_drive(3)) == 3
+
+
+# ── Finished-job retention (reaper) ──────────────────────────────────────────
+
+def test_reaper_evicts_expired_finished_jobs(monkeypatch):
+    """Finished jobs past the TTL are evicted; recent ones and non-finished
+    (queued/running) jobs are always kept."""
+    monkeypatch.setattr(pipeline_service, "_JOB_RETENTION_SECONDS", 100)
+    monkeypatch.setattr(pipeline_service, "_MAX_FINISHED_JOBS", 1000)
+    now = 1_000_000  # ms
+    J = pipeline_service._JOBS
+    J["old_done"]   = {"job_id": "old_done",   "status": "done",
+                       "finished_ms": now - 200_000}   # 200s old > 100s TTL
+    J["new_done"]   = {"job_id": "new_done",   "status": "done",
+                       "finished_ms": now - 50_000}    # 50s old → keep
+    J["old_failed"] = {"job_id": "old_failed", "status": "failed",
+                       "finished_ms": now - 500_000}   # evict
+    J["running"]    = {"job_id": "running",    "status": "running"}
+    J["queued"]     = {"job_id": "queued",     "status": "queued"}
+
+    n = asyncio.run(pipeline_service._evict_finished_jobs(now_ms=now))
+
+    assert n == 2
+    assert set(J.keys()) == {"new_done", "running", "queued"}
+
+
+def test_reaper_caps_retained_finished_jobs(monkeypatch):
+    """When over MAX_FINISHED_JOBS, the oldest finished jobs are evicted down
+    to the cap; running jobs never count against or fall to the cap."""
+    monkeypatch.setattr(pipeline_service, "_JOB_RETENTION_SECONDS", 10**9)  # no TTL expiry
+    monkeypatch.setattr(pipeline_service, "_MAX_FINISHED_JOBS", 3)
+    now = 1_000_000
+    J = pipeline_service._JOBS
+    # 5 finished jobs, j0 oldest … j4 newest.
+    for i in range(5):
+        J[f"j{i}"] = {"job_id": f"j{i}", "status": "done",
+                      "finished_ms": now - (5 - i) * 1000}
+    J["run"] = {"job_id": "run", "status": "running"}
+
+    n = asyncio.run(pipeline_service._evict_finished_jobs(now_ms=now))
+
+    assert n == 2                                    # 5 finished − cap 3
+    assert "j0" not in J and "j1" not in J           # two oldest gone
+    assert {"j2", "j3", "j4", "run"} == set(J.keys())
+
+
+def test_lifespan_starts_and_stops_reaper():
+    """Entering/exiting the TestClient context drives the app lifespan, which
+    must create and cleanly cancel the background reaper without error."""
+    with TestClient(pipeline_service.app) as c:
+        assert c.get("/").status_code == 200

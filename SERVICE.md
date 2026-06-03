@@ -65,8 +65,10 @@ uvicorn pipeline_service:app --host 0.0.0.0 --port 8000 \
 | `MAIN_BACKEND_ENDPOINT` | Blob mode | on-end callback | Base URL of `amp2-backend` (e.g. `https://backend.example.com`). If unset, callbacks are silently skipped. |
 | `AZURE_STORAGE_CONNECTION_STRING` | Blob mode | download / upload / delete | Connection string for the shared Azure Storage account (works with Azurite locally). |
 | `PIPELINE_MAX_CONCURRENT_JOBS` | Optional | job scheduling | Max pipeline subprocesses run at once. Excess jobs wait (local-mode jobs stay `queued`). Each job uses **all CPU cores**, so raise this only on hosts with spare capacity. Defaults to `1` (fully serialized). Invalid / `<1` values clamp to `1`. Surfaced in `GET /health` as `max_concurrent_jobs`. |
+| `JOB_RETENTION_SECONDS` | Optional | job store | How long a **finished** (`done`/`failed`) job record is kept in memory after completion before the background reaper evicts it. Defaults to `3600` (1 h). Surfaced in `GET /health` as `job_retention_seconds`. |
+| `MAX_FINISHED_JOBS` | Optional | job store | Hard cap on retained finished job records; when exceeded the reaper evicts the oldest finished jobs first (independent of the TTL). Defaults to `1000`. Surfaced in `GET /health` as `max_finished_jobs`. |
 
-Local mode requires none of these (`PIPELINE_MAX_CONCURRENT_JOBS` still applies if set).
+Local mode requires none of these (the scheduling / retention vars still apply if set).
 
 See `.env.example` at the repo root.
 
@@ -620,11 +622,19 @@ curl -X POST http://localhost:8000/hooks/new-segmentation-job \
 
 - **No auth on local-mode `/jobs*` routes.** Intentional — dev convenience.
   Put a reverse proxy in front if exposed beyond a private network.
-- **No persistence.** Restarting the service forgets every job. Results
-  on disk (local mode) and in Azure (blob mode) persist; `job_id`s do not.
-- **No queueing.** Submitting 50 jobs at once kicks off 50 subprocesses
-  immediately. The platform should rate-limit, or we add a `concurrent_jobs`
-  cap (one line of code).
+- **No persistence (single-replica only).** Job state lives in an in-memory
+  dict, so restarting the service forgets every job. Results on disk (local
+  mode) and in Azure (blob mode) persist; `job_id`s do not. **A restart while
+  a blob job is in flight loses it silently — the on-end callback never
+  fires.** Memory growth itself is bounded (a background reaper evicts finished
+  jobs per `JOB_RETENTION_SECONDS` / `MAX_FINISHED_JOBS`), but surviving a
+  restart needs a durable store (Redis) — swap the `_JOBS` dict when the
+  platform needs multi-replica or restart-safe jobs.
+- **Concurrency is capped, not a full queue.** `PIPELINE_MAX_CONCURRENT_JOBS`
+  (default 1) bounds how many pipeline subprocesses run at once; excess
+  submissions wait on an in-process semaphore rather than all spawning at
+  once. There is no durable/priority queue — for that, see the persistence
+  note above.
 - **No cancel endpoint.** A submitted job runs to completion. If needed,
   propagate `proc.terminate()` to the subprocess.
 - **No intermediate-stage artifacts in Azure.** The per-stage PLYs

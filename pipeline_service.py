@@ -71,6 +71,7 @@ import shutil
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
@@ -252,6 +253,35 @@ def _job_semaphore() -> asyncio.Semaphore:
         sem = asyncio.Semaphore(_MAX_CONCURRENT_JOBS)
         _JOB_SEMAPHORES[loop] = sem
     return sem
+
+
+# ── Finished-job retention ──────────────────────────────────────────────────
+#
+# The in-memory ``_JOBS`` store would otherwise grow without bound — every
+# submitted job stays resident until a manual DELETE. A background reaper
+# (started by the app lifespan) evicts *finished* jobs (``done`` / ``failed``)
+# once they are older than ``JOB_RETENTION_SECONDS``, and hard-caps the number
+# of retained finished jobs at ``MAX_FINISHED_JOBS`` (oldest evicted first).
+# ``queued`` / ``running`` jobs are never evicted. NOTE: this bounds memory; it
+# does NOT make job state survive a process restart — see SERVICE.md for the
+# persistence caveat (in-flight jobs are lost on restart).
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        _log.warning("Invalid %s=%r; using default %d", name, raw, default)
+        return default
+
+
+_JOB_RETENTION_SECONDS = _int_env("JOB_RETENTION_SECONDS", 3600)
+_MAX_FINISHED_JOBS = _int_env("MAX_FINISHED_JOBS", 1000)
+_REAPER_INTERVAL_SECONDS = 60
+
+_FINISHED_STATES = ("done", "failed")
 
 
 def _utcnow() -> str:
@@ -747,6 +777,76 @@ def _resolve_run_folder(result_path: str) -> Optional[str]:
     return None
 
 
+# ── Finished-job reaper ─────────────────────────────────────────────────────
+
+async def _evict_finished_jobs(now_ms: Optional[int] = None) -> int:
+    """Run one retention sweep over ``_JOBS``. Returns the number evicted.
+
+    Evicts finished jobs that are older than the retention window, then — if
+    still over the cap — evicts the oldest finished jobs until at the cap.
+    Never touches ``queued`` / ``running`` jobs. Safe to call concurrently
+    (holds ``_JOBS_LOCK``).
+    """
+    if now_ms is None:
+        now_ms = _now_ms()
+    ttl_ms = _JOB_RETENTION_SECONDS * 1000
+
+    async with _JOBS_LOCK:
+        finished = [
+            (jid, j) for jid, j in _JOBS.items()
+            if j.get("status") in _FINISHED_STATES
+        ]
+
+        to_evict: set[str] = set()
+        # 1. TTL expiry. Jobs without a ``finished_ms`` (shouldn't happen for a
+        #    finished job) are left alone rather than evicted on a guess.
+        for jid, j in finished:
+            fin = j.get("finished_ms")
+            if fin is not None and now_ms - fin > ttl_ms:
+                to_evict.add(jid)
+
+        # 2. Hard cap on the survivors (oldest finished evicted first).
+        survivors = [(jid, j) for jid, j in finished if jid not in to_evict]
+        if len(survivors) > _MAX_FINISHED_JOBS:
+            survivors.sort(key=lambda kv: kv[1].get("finished_ms") or 0)
+            overflow = len(survivors) - _MAX_FINISHED_JOBS
+            for jid, _ in survivors[:overflow]:
+                to_evict.add(jid)
+
+        for jid in to_evict:
+            del _JOBS[jid]
+
+    return len(to_evict)
+
+
+async def _reaper_loop() -> None:
+    """Periodically evict expired finished jobs until cancelled."""
+    while True:
+        try:
+            await asyncio.sleep(_REAPER_INTERVAL_SECONDS)
+            n = await _evict_finished_jobs()
+            if n:
+                _log.info("Job reaper evicted %d finished job(s)", n)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:  # pragma: no cover - defensive; keep the loop alive
+            _log.error("Job reaper sweep failed: %r", e)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    """Start the background reaper for the app's lifetime, stop it on shutdown."""
+    reaper = asyncio.create_task(_reaper_loop())
+    try:
+        yield
+    finally:
+        reaper.cancel()
+        try:
+            await reaper
+        except asyncio.CancelledError:
+            pass
+
+
 # ── FastAPI application ─────────────────────────────────────────────────────
 
 app = FastAPI(
@@ -757,6 +857,7 @@ app = FastAPI(
         "for production integration with amp2-backend."
     ),
     version="0.2.0",
+    lifespan=_lifespan,
 )
 
 
@@ -794,6 +895,8 @@ async def health() -> dict[str, Any]:
         "jobs_total": n_jobs,
         "jobs_running": running,
         "max_concurrent_jobs": _MAX_CONCURRENT_JOBS,
+        "job_retention_seconds": _JOB_RETENTION_SECONDS,
+        "max_finished_jobs": _MAX_FINISHED_JOBS,
         "info": {
             "storage": storage_info,
             "callback": {
