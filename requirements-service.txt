@@ -1,0 +1,20 @@
+# ============================================================================
+# Service-only dependencies for pipeline_service.py (the FastAPI HTTP wrapper).
+# ============================================================================
+#
+# Pulled in automatically by `pip install -r requirements.txt`. Install this
+# file standalone for a service-only environment: pipeline_service.py imports
+# none of the 3D / scientific stack (no open3d, numpy, scipy) — it spawns
+# run_pipeline.py as a subprocess, so the API process needs only these. That is
+# also why the service contract tests can run on Python 3.13, where open3d has
+# no wheels.
+#
+# Single source of truth for the service pins — do not duplicate them in
+# requirements.txt or in CI.
+# ============================================================================
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+pydantic==2.10.4
+httpx==0.28.1              # main_backend.py on-end callback + fastapi TestClient
+azure-storage-blob==12.24.0  # azure_blob.py source download / result upload / delete
+tenacity==9.0.0            # exponential-backoff retry for the on-end callback

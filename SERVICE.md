@@ -64,8 +64,9 @@ uvicorn pipeline_service:app --host 0.0.0.0 --port 8000 \
 | `APP_WHITELISTED_IPS` | Optional | inbound auth | Comma-separated list of allowed caller IPs. If unset, no IP filtering is applied. |
 | `MAIN_BACKEND_ENDPOINT` | Blob mode | on-end callback | Base URL of `amp2-backend` (e.g. `https://backend.example.com`). If unset, callbacks are silently skipped. |
 | `AZURE_STORAGE_CONNECTION_STRING` | Blob mode | download / upload / delete | Connection string for the shared Azure Storage account (works with Azurite locally). |
+| `PIPELINE_MAX_CONCURRENT_JOBS` | Optional | job scheduling | Max pipeline subprocesses run at once. Excess jobs wait (local-mode jobs stay `queued`). Each job uses **all CPU cores**, so raise this only on hosts with spare capacity. Defaults to `1` (fully serialized). Invalid / `<1` values clamp to `1`. Surfaced in `GET /health` as `max_concurrent_jobs`. |
 
-Local mode requires none of these.
+Local mode requires none of these (`PIPELINE_MAX_CONCURRENT_JOBS` still applies if set).
 
 See `.env.example` at the repo root.
 

@@ -391,3 +391,46 @@ def test_cannot_delete_running_job(client: TestClient, fake_scan: Path,
 
     r = client.delete(f"/jobs/{job_id}")
     assert r.status_code == 409
+
+
+# ── Concurrency cap ─────────────────────────────────────────────────────────
+
+def test_concurrency_cap_bounds_in_flight_jobs(monkeypatch):
+    """``_execute_pipeline`` must never run more than the configured cap of
+    pipeline subprocesses at once, regardless of how many jobs are launched.
+
+    Drives the gate directly (not through HTTP) so the assertion is
+    deterministic and independent of the TestClient event-loop lifecycle.
+    The inner runner is stubbed to record peak concurrency instead of spawning
+    a real subprocess.
+    """
+    state = {"current": 0, "peak": 0}
+
+    async def _inner(job_id, file_path, start_from, options):
+        state["current"] += 1
+        state["peak"] = max(state["peak"], state["current"])
+        await asyncio.sleep(0.05)  # hold the slot so overlap is observable
+        state["current"] -= 1
+
+    monkeypatch.setattr(pipeline_service, "_execute_pipeline_inner", _inner)
+
+    async def _drive(cap: int) -> int:
+        # Reset cap + per-loop semaphore registry so a fresh semaphore is
+        # created with this cap on the current loop.
+        monkeypatch.setattr(pipeline_service, "_MAX_CONCURRENT_JOBS", cap)
+        pipeline_service._JOB_SEMAPHORES.clear()
+        state["current"] = 0
+        state["peak"] = 0
+        opts = pipeline_service.ProcessingOptions()
+        await asyncio.gather(*(
+            pipeline_service._execute_pipeline(
+                f"job{i}", "/fake.ply", "preprocess", opts
+            )
+            for i in range(6)
+        ))
+        return state["peak"]
+
+    # cap = 1 → fully serialized, never more than one in flight.
+    assert asyncio.run(_drive(1)) == 1
+    # cap = 3 → exactly three run concurrently when six are launched at once.
+    assert asyncio.run(_drive(3)) == 3

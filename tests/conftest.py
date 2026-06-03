@@ -6,9 +6,30 @@ Creates synthetic point clouds so tests don't require real scan data.
 
 import sys
 import os
-import numpy as np
-import open3d as o3d
 import pytest
+
+# numpy and open3d are only needed by the synthetic-point-cloud fixtures below.
+# Import them lazily so tests that don't touch point clouds (e.g. the HTTP
+# service contract tests, and CI lanes without the heavy 3D stack) can still be
+# collected and run instead of the whole session aborting at import time.
+# Fixtures that need the 3D stack skip cleanly via ``_require_o3d()`` — and
+# since open3d depends on numpy, a present open3d guarantees a present numpy.
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - depends on the install environment
+    np = None
+
+try:
+    import open3d as o3d
+except ImportError:  # pragma: no cover - depends on the install environment
+    o3d = None
+
+
+def _require_o3d():
+    """Skip the calling test if open3d isn't installed in this environment."""
+    if o3d is None:
+        pytest.skip("open3d not installed in this environment")
+    return o3d
 
 # Add preprocessing/ and segmentation/ to path so their modules can be imported
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +46,7 @@ def synthetic_box_pcd():
     A synthetic point cloud shaped like a hollow box room (~1000 points).
     Has floor, ceiling, and 4 walls — useful for testing segmentation logic.
     """
+    _require_o3d()
     points = []
     density = 10  # points per meter
 
@@ -66,6 +88,7 @@ def synthetic_box_pcd():
 @pytest.fixture
 def synthetic_plane_pcd():
     """A flat point cloud on the XY plane (z=0), 500 points."""
+    _require_o3d()
     rng = np.random.default_rng(42)
     n = 500
     points = np.column_stack([
@@ -81,6 +104,7 @@ def synthetic_plane_pcd():
 @pytest.fixture
 def synthetic_cluster_pcd():
     """A small blob of points centered near origin (~100 points)."""
+    _require_o3d()
     rng = np.random.default_rng(99)
     points = rng.normal(0, 0.3, (100, 3))
     pcd = o3d.geometry.PointCloud()
@@ -100,6 +124,7 @@ def synthetic_two_storey_pcd():
     Footprint (6x8m) > total height (5.3m) so Z is correctly detected
     as vertical axis (smallest range convention).
     """
+    _require_o3d()
     points = []
     density = 10  # points per meter
 
@@ -147,6 +172,7 @@ def synthetic_two_storey_pcd():
 @pytest.fixture
 def tmp_ply_file(tmp_path, synthetic_plane_pcd):
     """Write a synthetic point cloud to a temporary .ply file."""
+    _require_o3d()
     ply_path = str(tmp_path / "test_cloud.ply")
     o3d.io.write_point_cloud(ply_path, synthetic_plane_pcd)
     return ply_path

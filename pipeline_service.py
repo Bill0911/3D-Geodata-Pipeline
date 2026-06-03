@@ -205,6 +205,55 @@ _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = asyncio.Lock()
 
 
+# ── Concurrency cap ─────────────────────────────────────────────────────────
+#
+# Bounds how many pipeline subprocesses run at once. Each ``run_pipeline.py``
+# subprocess itself fans out across all CPU cores (a ``ProcessPoolExecutor``
+# per storey in ``ransac/run.py``), so without this cap N concurrent jobs
+# spawn N × all-cores workers and thrash the host into OOM. Excess jobs wait
+# on the semaphore — local-mode jobs stay in their advertised ``queued`` state
+# until a slot frees; blob-mode jobs may overlap their Azure download (I/O)
+# and then wait here for a compute slot. Configurable via
+# ``PIPELINE_MAX_CONCURRENT_JOBS``; defaults to 1 (fully serialized — the safe
+# default for the single-replica, all-cores-per-job deployment model).
+
+def _max_concurrent_jobs() -> int:
+    raw = os.environ.get("PIPELINE_MAX_CONCURRENT_JOBS", "1").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        _log.warning(
+            "Invalid PIPELINE_MAX_CONCURRENT_JOBS=%r; defaulting to 1", raw
+        )
+        return 1
+    if n < 1:
+        _log.warning(
+            "PIPELINE_MAX_CONCURRENT_JOBS=%d < 1; clamping to 1", n
+        )
+        return 1
+    return n
+
+
+_MAX_CONCURRENT_JOBS = _max_concurrent_jobs()
+
+# One semaphore per event loop. Created lazily inside the running loop rather
+# than at import time: a single module-level ``asyncio.Semaphore`` reused
+# across loops raises "bound to a different event loop" (hit by test harnesses
+# that spin a fresh loop per request). In production there is exactly one loop,
+# so this registry holds exactly one entry.
+_JOB_SEMAPHORES: dict[Any, asyncio.Semaphore] = {}
+
+
+def _job_semaphore() -> asyncio.Semaphore:
+    """Get-or-create the concurrency semaphore bound to the running loop."""
+    loop = asyncio.get_running_loop()
+    sem = _JOB_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_JOBS)
+        _JOB_SEMAPHORES[loop] = sem
+    return sem
+
+
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -335,6 +384,23 @@ def _build_command(
 # ── Pipeline subprocess runner ──────────────────────────────────────────────
 
 async def _execute_pipeline(
+    job_id: str,
+    file_path: str,
+    start_from: StartFrom,
+    options: ProcessingOptions,
+) -> None:
+    """Acquire a compute slot, then run the pipeline subprocess.
+
+    Thin gate around ``_execute_pipeline_inner`` so the concurrency cap covers
+    both local- and blob-mode flows at the single point where the heavyweight
+    subprocess is spawned. Blob downloads happen before this call and so are
+    free to overlap; only the CPU-bound pipeline runs are bounded.
+    """
+    async with _job_semaphore():
+        await _execute_pipeline_inner(job_id, file_path, start_from, options)
+
+
+async def _execute_pipeline_inner(
     job_id: str,
     file_path: str,
     start_from: StartFrom,
@@ -727,6 +793,7 @@ async def health() -> dict[str, Any]:
         "pipeline_root": _ROOT,
         "jobs_total": n_jobs,
         "jobs_running": running,
+        "max_concurrent_jobs": _MAX_CONCURRENT_JOBS,
         "info": {
             "storage": storage_info,
             "callback": {
@@ -898,8 +965,15 @@ async def get_results(job_id: str) -> JobResultsResponse:
 
 
 @app.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_job(job_id: str) -> None:
-    """Remove a job record from memory. Does not delete pipeline output files."""
+async def delete_job(job_id: str):
+    """Remove a job record from memory. Does not delete pipeline output files.
+
+    No ``-> None`` return annotation on purpose: a 204 response must not carry a
+    body, and some FastAPI versions (e.g. 0.115.x) synthesize a response model
+    from the return annotation and then assert-fail at import time ("Status code
+    204 must not have a response body"). Omitting it keeps this route importable
+    across the supported FastAPI range.
+    """
     async with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if job is None:

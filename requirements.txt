@@ -1,21 +1,37 @@
-numpy
-matplotlib
-scipy
-scikit-image
-scikit-learn
-open3d
-shapely
-laspy[lazrs]
-pytest
-questionary
-rich
+# ============================================================================
+# 3D Geodata Pipeline — pinned dependencies
+# ============================================================================
+#
+# REQUIRES CPython >= 3.10, < 3.13.
+#   open3d ships no wheels for Python 3.13 (and none below 3.10), so the
+#   pipeline cannot be installed or imported outside this range. Target 3.12.
+#   `pip install -r requirements.txt` does NOT enforce this — verify with:
+#       python --version          # must be 3.10.x / 3.11.x / 3.12.x
+#
+# Versions are pinned for reproducibility: the scientific stack (numpy 2.0,
+# open3d, scipy) has shipped breaking changes between releases, so an unpinned
+# install months from now can silently pull an incompatible combo and break the
+# pipeline with no code change. This set is mutually compatible on CPython 3.12.
+# Re-freeze after any deliberate upgrade:  pip freeze > requirements.lock.txt
+# ============================================================================
 
-# Extra dependencies for pipeline_service.py only.
-# Install on top of requirements.txt when running the HTTP wrapper:
+# ── Core 3D / scientific stack ──────────────────────────────────────────────
+open3d==0.19.0              # last release with numpy-2 support; py3.8–3.12 wheels
+numpy>=1.26,<2.3            # 2.0 was a breaking release; cap below untested majors
+scipy==1.13.1              # first scipy line with numpy-2 support
+scikit-image==0.24.0       # morphology / region-growing helpers
+scikit-learn==1.5.2        # DBSCAN, PCA
+shapely==2.0.6             # room polygon / alpha-shape geometry
+laspy[lazrs]==2.5.4        # .las / .laz loading
+matplotlib==3.9.2          # diagnostic charts + room-map PNGs
 
-fastapi>=0.110
-uvicorn[standard]>=0.27
-pydantic>=2.5
-httpx>=0.27                 # used by main_backend.py for the on-end callback (and by fastapi.testclient.TestClient)
-azure-storage-blob>=12.19   # used by azure_blob.py for source download / result upload / source delete
-tenacity>=8.2               # exponential-backoff retry for the on-end callback
+# ── CLI / orchestration ─────────────────────────────────────────────────────
+questionary==2.0.1         # interactive prompts in run_pipeline.py
+rich==13.9.4               # pipeline_ui.py reporter output
+pytest==8.3.4              # test suite
+
+# ── HTTP service wrapper (pipeline_service.py) ──────────────────────────────
+# Service-only deps live in requirements-service.txt (single source of truth)
+# so a service-only or CI lane can install them without the 3D stack. This
+# reference makes `pip install -r requirements.txt` still pull everything.
+-r requirements-service.txt
