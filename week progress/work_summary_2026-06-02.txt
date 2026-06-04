@@ -1,0 +1,7 @@
+Work Summary - Tuesday, June 2, 2026
+
+1. Preprocessing | Centering Offset Sidecar: Updated `_center_cloud` in `preprocessing/base.py` to record `self.world_offset` and save it as a numpy sidecar file (`<base>_world_offset.npy`) next to the preprocessed point cloud. This captures the exact translation vector subtracted when centering the raw point cloud at the origin.
+
+2. Region Growing | Coordinate Frame Restoration: Implemented `_load_world_offset` and `_offset_rooms_to_world` in `segmentation/region_growing.py`. This reads the world offset sidecar and re-adds the offset to the room coordinates (centroid, bbox, floor_z, bbox_3d, boundary, and holes fields) before saving. This shifts all coordinates in the emitted `_rooms.json` from the centered grid frame back into the raw scan's native frame (native = centered + world_offset), resolving a systematic alignment offset on the backend while preserving the centered frame for the diagnostic `_room_map.png`.
+
+3. Orchestrator & Documentation | JSON Merge & Skill Update: Updated `merge_rooms_json` in `pipeline_paths.py` to propagate the `world_offset` metadata into the merged multi-storey JSON output. Documented the updated coordinate frame behavior and validation guidelines under `.claude/skills/area_measurement/SKILL.md`.

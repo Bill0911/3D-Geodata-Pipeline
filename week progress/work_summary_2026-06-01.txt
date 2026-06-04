@@ -1,0 +1,7 @@
+Work Summary - Monday, June 1, 2026
+
+1. Potree service | LCC scan integration: Currently the backend service cannot read and process LCC scans, this is currently studied how to convert the lcc scans to supported format for Potree processing.
+
+2. Potree service | Implementation: The solution was found, the .lcc/data.bin format was cracked, reversed the 32-byte-per-splat layout (XYZ float32 + RGB, plus opacity/scale/rotation) and confirmed it with the bounding box and colors. And added .lcc support to the backend service.
+
+3. Pipeline report: Continued updating DBSCAN Clustering chapter to align with the current state of the pipeline stage. 
