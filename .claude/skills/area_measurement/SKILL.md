@@ -306,15 +306,16 @@ align to the cloud with **no manual offset**.
 - `region_growing._load_world_offset(run_folder)` locates that sidecar
   (probes `stages/preprocessing/` at the storey level and its parent, plus
   legacy flat). Missing sidecar → `[0,0,0]` (legacy/no-op, coords stay centered).
-- The transform is applied to a **deep copy** in `_offset_rooms_to_world`, so the
-  `_room_map.png` keeps plotting in the centered grid frame (its background grid
-  is centered). Only `_rooms.json` is shifted.
+- The transform + field-slimming happen together in `_build_output_rooms`, which
+  builds the output list from (not in place of) the in-memory dicts, so the
+  `_room_map.png` keeps plotting in the centered grid frame with the full dicts.
+  Only `_rooms.json` is shifted and slimmed.
 - `world_offset` is recorded in both per-storey metadata and the merged
   platform-facing JSON for backend verification. **Coordinates are already baked
   — do not add it again downstream.**
-- Affected fields: `centroid`, `bbox_min/max`, `floor_z`, `bbox_3d`, `boundary_2d`,
-  `holes_2d` (or `boundary_3d`/`holes_3d`). `width_m`/`depth_m`/areas are
-  translation-invariant and unchanged.
+- Offset-affected emitted fields: `centroid`, `floor_z`, `boundary_2d`,
+  `holes_2d` (or `boundary_3d`/`holes_3d`). See the schema-2.1 note below for
+  which fields are emitted vs dropped.
 
 ### JSON Structure
 ```json
@@ -329,20 +330,26 @@ align to the cloud with **no manual offset**.
   "rooms": [
     {
       "room_id": 1,
-      "region_label": 3,
       "area_m2": 22.35,
-      "area_grid_m2": 22.10,
-      "area_alpha_m2": 22.35,
-      "is_outdoor": false,
       "centroid": [1.234, 5.678],
-      "bbox_min": [0.1, 0.5],
-      "bbox_max": [5.3, 4.8],
-      "width_m": 5.2,
-      "depth_m": 4.3
+      "floor_z": -2.184,
+      "boundary_2d": [[0.1, 0.5], [5.3, 0.5], [5.3, 4.8], [0.1, 4.8]],
+      "holes_2d": []
     }
   ]
 }
 ```
+
+> **Schema 2.1 — slimmed rooms.** As of schema 2.1, `_build_output_rooms`
+> (in `_save_json`) emits only `room_id`, `area_m2`, `centroid`, `floor_z`,
+> `boundary_2d`, `holes_2d` per room (+ top-level `world_offset`). The
+> following were **dropped** as diagnostic or derivable from `boundary_2d` +
+> `floor_z`: `region_label`, `area_grid_m2`, `area_alpha_m2`, `is_outdoor`,
+> `bbox_min`/`bbox_max`, `width_m`/`depth_m`, `bbox_3d`. The **in-memory**
+> room dicts built by `_compute_room_areas` keep all fields (the room-map PNG
+> and outdoor-exclusion logic depend on them) — only the written JSON is slim.
+> If `config.boundary_emit_2d=False`, `boundary_3d`/`holes_3d` replace the 2D
+> rings.
 
 ## Troubleshooting
 

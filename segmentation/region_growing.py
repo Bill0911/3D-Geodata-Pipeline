@@ -2177,10 +2177,22 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
             regularize_snap_deg=config.boundary_regularize_snap_deg,
         )
 
+        # Headline area = shoelace of the *emitted* polygon (outer ring), so the
+        # reported number matches the boundary the user sees and edits in the
+        # Potree viewer (whose getArea() is the same outer-ring shoelace).
+        # alpha/grid areas are retained below as in-memory diagnostics.
+        # See segmentation/room_edit.py and the area-measurement SKILL.
+        # Use columns [0,1] to match ring_to_2d (the emit path), so this area
+        # is the shoelace of the exact polygon written to boundary_2d.
+        from segmentation.room_edit import polygon_area
+        poly_area = polygon_area([[p[0], p[1]] for p in boundary_3d])
+        if poly_area <= 0:
+            poly_area = final_area  # degenerate polygon -> keep alpha/grid value
+
         room_info = {
             'room_id': room_idx,
             'region_label': int(region_id),
-            'area_m2': round(float(final_area), 2),
+            'area_m2': round(float(poly_area), 2),
             'area_grid_m2': round(float(grid_area), 2),
             'area_alpha_m2': round(float(alpha_area), 2),
             'is_outdoor': bool(is_outdoor),
@@ -2203,26 +2215,27 @@ def _compute_room_areas(valid_regions, room_labels, ceiling_coverage,
     return rooms_data
 
 
-def _offset_rooms_to_world(rooms_data, world_offset, horiz_axes,
-                           vertical_axis_name):
-    """Return a deep copy of ``rooms_data`` with the centering offset re-added
-    so every coordinate is in the raw scan's native frame.
+def _build_output_rooms(rooms_data, world_offset, horiz_axes,
+                        vertical_axis_name):
+    """Build the slim, native-frame room list written to ``_rooms.json``.
 
-    ``rooms_data`` stays untouched (the room-map PNG still needs the centered
-    frame). ``world_offset`` is a 3-vector indexed by world axis; 2D fields
-    (centroid/bbox/boundary) carry the two horizontal components, ``floor_z``
-    carries the vertical component, and 3D fields carry the full vector.
-    Distances (``width_m``/``depth_m``) are translation-invariant and unchanged.
+    Two jobs in one pass:
+
+    1. **Re-frame** — re-add the preprocessing centering offset so coordinates
+       are in the raw scan's native frame (``native = centered + world_offset``),
+       which is what the backend renders. ``world_offset`` is a 3-vector indexed
+       by world axis; 2D fields carry the two horizontal components, ``floor_z``
+       the vertical component, 3D fields the full vector.
+    2. **Slim** — keep only what the platform needs (identity, size, label
+       point, boundary shape) and drop diagnostic/derivable fields:
+       ``region_label``, ``area_grid_m2``, ``area_alpha_m2``, ``is_outdoor``,
+       ``bbox_min``/``bbox_max``, ``width_m``/``depth_m``, ``bbox_3d`` — all
+       recoverable from ``boundary_2d`` + ``floor_z`` or internal-only.
+
+    ``rooms_data`` is left untouched (the room-map PNG still needs the full,
+    centered dicts).
     """
-    import copy
-    rooms_out = copy.deepcopy(rooms_data)
-    if world_offset is None:
-        return rooms_out
-
-    wo = np.asarray(world_offset, dtype=float)
-    if not np.any(wo):
-        return rooms_out
-
+    wo = np.zeros(3) if world_offset is None else np.asarray(world_offset, dtype=float)
     vert_axis = {'X': 0, 'Y': 1, 'Z': 2}[vertical_axis_name]
     off_u = float(wo[horiz_axes[0]])
     off_v = float(wo[horiz_axes[1]])
@@ -2236,25 +2249,24 @@ def _offset_rooms_to_world(rooms_data, world_offset, horiz_axes,
                 round(float(pt[1]) + float(wo[1]), 3),
                 round(float(pt[2]) + float(wo[2]), 3)]
 
-    for r in rooms_out:
-        if 'centroid' in r:
-            r['centroid'] = shift_uv(r['centroid'])
-        if 'bbox_min' in r:
-            r['bbox_min'] = shift_uv(r['bbox_min'])
-        if 'bbox_max' in r:
-            r['bbox_max'] = shift_uv(r['bbox_max'])
-        if 'floor_z' in r:
-            r['floor_z'] = round(float(r['floor_z']) + off_z, 3)
-        if 'bbox_3d' in r:
-            r['bbox_3d'] = [shift_xyz(p) for p in r['bbox_3d']]
+    rooms_out = []
+    for r in rooms_data:
+        slim = {
+            'room_id': r['room_id'],
+            'area_m2': r['area_m2'],
+            'centroid': shift_uv(r['centroid']),
+            'floor_z': round(float(r['floor_z']) + off_z, 3),
+        }
+        # Preserve whichever boundary representation was emitted upstream.
         if r.get('boundary_2d') is not None:
-            r['boundary_2d'] = [shift_uv(p) for p in r['boundary_2d']]
-        if r.get('holes_2d') is not None:
-            r['holes_2d'] = [[shift_uv(p) for p in h] for h in r['holes_2d']]
-        if r.get('boundary_3d') is not None:
-            r['boundary_3d'] = [shift_xyz(p) for p in r['boundary_3d']]
-        if r.get('holes_3d') is not None:
-            r['holes_3d'] = [[shift_xyz(p) for p in h] for h in r['holes_3d']]
+            slim['boundary_2d'] = [shift_uv(p) for p in r['boundary_2d']]
+            slim['holes_2d'] = [[shift_uv(p) for p in h]
+                                for h in r.get('holes_2d', [])]
+        else:
+            slim['boundary_3d'] = [shift_xyz(p) for p in r.get('boundary_3d', [])]
+            slim['holes_3d'] = [[shift_xyz(p) for p in h]
+                                for h in r.get('holes_3d', [])]
+        rooms_out.append(slim)
 
     return rooms_out
 
@@ -2276,12 +2288,11 @@ def _save_json(rooms_data, run_folder, base_name, grid_res,
         except ValueError:
             storey_index = 1
 
-    # Re-add the preprocessing centering offset so emitted coordinates are in
-    # the raw scan's native frame (native = centered + world_offset) — what the
-    # backend renders. Done here (JSON boundary) rather than upstream so the
-    # room-map PNG keeps using the centered grid frame for its overlays.
-    rooms_out = _offset_rooms_to_world(rooms_data, world_offset,
-                                       horiz_axes, vertical_axis_name)
+    # Build the slim, native-frame room list (re-add centering offset + drop
+    # diagnostic/derivable fields). Done here (JSON boundary) rather than
+    # upstream so the room-map PNG keeps the full, centered dicts for overlays.
+    rooms_out = _build_output_rooms(rooms_data, world_offset,
+                                    horiz_axes, vertical_axis_name)
     wo_meta = [round(float(v), 6) for v in
                (np.zeros(3) if world_offset is None
                 else np.asarray(world_offset, dtype=float))]

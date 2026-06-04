@@ -617,7 +617,12 @@ def merge_rooms_json(per_storey_paths: List[str], *, scan_name: str,
     storeys_out.sort(key=lambda s: s["storey_index"])
 
     merged = {
-        "schema_version": "2.0",  # 2.0: rooms emit boundary_2d/holes_2d + floor_z (was boundary_3d/holes_3d)
+        # 2.1: slimmed rooms — only room_id/area_m2/centroid/floor_z/boundary_2d/
+        #      holes_2d (+ top-level world_offset). Dropped region_label,
+        #      area_grid_m2, area_alpha_m2, is_outdoor, bbox_min/max, width_m,
+        #      depth_m, bbox_3d (derivable from boundary_2d+floor_z or internal).
+        # 2.0: rooms emit boundary_2d/holes_2d + floor_z (was boundary_3d/holes_3d)
+        "schema_version": "2.1",
         "scan_name": scan_name,
         "run_timestamp": run_timestamp,
         "n_storeys": len(storeys_out),
