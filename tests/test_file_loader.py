@@ -11,7 +11,7 @@ import numpy as np
 import open3d as o3d
 import pytest
 
-from file_loader import (
+from preprocessing.file_loader import (
     load_point_cloud,
     load_ply,
     _FORMAT_LOADERS,

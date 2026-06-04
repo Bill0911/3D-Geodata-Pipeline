@@ -5,18 +5,13 @@ watershed room splitting (Approach B).
 Uses synthetic data — no real scan files needed.
 """
 
-import sys
-import os
 import numpy as np
 import pytest
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SEGMENTATION_DIR = os.path.join(PROJECT_ROOT, "segmentation")
-# Insert segmentation LAST so it wins over preprocessing for 'config'
-sys.path.insert(0, os.path.join(PROJECT_ROOT, "preprocessing"))
-sys.path.insert(0, SEGMENTATION_DIR)
-
-from region_growing import (
+# Import stage modules as packages (project root is on sys.path via conftest).
+# region_growing.py manages its own sibling imports (file_loader) and loads its
+# own config.py via importlib, so no per-test sys.path juggling is needed.
+from segmentation.region_growing import (
     _fit_2d_line_segments,
     _draw_line_segments_on_grid,
     _detect_and_close_wall_gaps,
@@ -25,7 +20,7 @@ from region_growing import (
     _UnionFind,
     points_to_grid,
 )
-from config import SegmentationConfig
+from segmentation.config import SegmentationConfig
 from scipy import ndimage
 
 

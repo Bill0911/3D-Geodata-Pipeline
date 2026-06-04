@@ -31,13 +31,16 @@ def _require_o3d():
         pytest.skip("open3d not installed in this environment")
     return o3d
 
-# Add preprocessing/ and segmentation/ to path so their modules can be imported
+# Put only the project root on sys.path and import stage modules as packages
+# (e.g. ``from preprocessing.config import ...``), exactly as run_pipeline.py
+# does. Do NOT add the individual stage dirs: preprocessing/ and segmentation/
+# both contain a ``config.py``, so injecting both lets a bare ``from config
+# import ...`` resolve to whichever wins the sys.path race — a collision that
+# only surfaces once the whole suite is collected together. Package-qualified
+# imports make each module unambiguous.
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PREPROCESSING_DIR = os.path.join(PROJECT_ROOT, "preprocessing")
-SEGMENTATION_DIR = os.path.join(PROJECT_ROOT, "segmentation")
-sys.path.insert(0, PREPROCESSING_DIR)
-sys.path.insert(0, SEGMENTATION_DIR)
-sys.path.insert(0, PROJECT_ROOT)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 
 @pytest.fixture

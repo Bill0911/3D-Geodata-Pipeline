@@ -9,8 +9,8 @@ import numpy as np
 import open3d as o3d
 import pytest
 
-from base import PreprocessingStrategy
-from config import PreprocessingConfig
+from preprocessing.base import PreprocessingStrategy
+from preprocessing.config import PreprocessingConfig
 
 
 class ConcreteStrategy(PreprocessingStrategy):

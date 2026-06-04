@@ -5,7 +5,7 @@ Verifies factory methods produce correct defaults and that LiDAR vs
 Gaussian configurations differ where expected.
 """
 
-from config import PreprocessingConfig
+from preprocessing.config import PreprocessingConfig
 
 
 class TestPreprocessingConfig:

@@ -6,7 +6,7 @@ import numpy as np
 import open3d as o3d
 import pytest
 
-from storey_separation import (
+from segmentation.storey_separation import (
     voxelize_point_cloud,
     extract_empty_space_components,
     group_components_into_storeys,
