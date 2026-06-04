@@ -15,8 +15,17 @@ import numpy as np
 import os
 import sys
 import time
+import multiprocessing as mp
 from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, as_completed
+
+# Force the "spawn" start method for the per-storey worker pool. On Linux the
+# default is "fork", which deadlocks here: forking after Open3D/OpenBLAS have
+# started their internal thread pools leaves the child holding locked mutexes,
+# so workers hang (futex_wait) at the first Open3D call. "spawn" starts a clean
+# interpreter — matching Windows' default — and is safe because workers receive
+# only a temp .ply path (no in-memory point cloud is pickled across the fork).
+_MP_CONTEXT = mp.get_context("spawn")
 
 # Add ransac/ to path for pipeline imports
 _RANSAC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -198,7 +207,8 @@ def run_ransac_on_detected(detection, cfg=None, paths=None):
 
         if is_parallel:
             all_results = [None] * n_storeys
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            with ProcessPoolExecutor(
+                    max_workers=max_workers, mp_context=_MP_CONTEXT) as executor:
                 futures = {
                     executor.submit(_storey_worker, *args): i
                     for i, args in enumerate(worker_args)
